@@ -142,7 +142,13 @@ class MainActivity : ComponentActivity() {
                             database = container.database,
                             taskRepository = container.taskRepository,
                             userPreferencesRepository = container.userPreferencesRepository,
-                            onRequestAlarmSync = { container.requestAlarmSync() }
+                            onRequestAlarmSync = { container.requestAlarmSync() },
+                            onCancelStaleAlarms = { codes ->
+                                container.alarmScheduler.cancelAlarms(codes)
+                            },
+                            onReconcileAlarmsNow = {
+                                container.alarmScheduler.syncAlarms()
+                            }
                         )
                     }
                 }
@@ -158,7 +164,9 @@ fun HabitMainShell(
     database: AppDatabase,
     taskRepository: TaskRepository,
     userPreferencesRepository: UserPreferencesRepository,
-    onRequestAlarmSync: () -> Unit
+    onRequestAlarmSync: () -> Unit,
+    onCancelStaleAlarms: (List<Int>) -> Unit = {},
+    onReconcileAlarmsNow: suspend () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -374,9 +382,10 @@ fun HabitMainShell(
                         LocalBackupManager.importBackup(
                             backup = backup,
                             database = database,
-                            userPreferencesRepository = userPreferencesRepository
+                            userPreferencesRepository = userPreferencesRepository,
+                            onCancelStaleAlarms = onCancelStaleAlarms,
+                            onReconcileAlarms = onReconcileAlarmsNow
                         )
-                        onRequestAlarmSync()
                     },
                     onRefreshAlarms = onRequestAlarmSync
                 )

@@ -41,6 +41,18 @@ interface ScheduledAlertLogDao {
 
     @Query(
         """
+        SELECT requestCode FROM scheduled_alert_logs
+        WHERE taskId IN (
+            SELECT id FROM tasks
+            WHERE recurrenceSeriesId = :seriesId
+              AND dateEpochDay >= :fromEpochDay
+        )
+        """
+    )
+    suspend fun getRequestCodesForSeriesFromDate(seriesId: String, fromEpochDay: Long): List<Int>
+
+    @Query(
+        """
         DELETE FROM scheduled_alert_logs
         WHERE taskId IN (
             SELECT id FROM tasks

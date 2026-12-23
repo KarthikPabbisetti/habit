@@ -3,8 +3,11 @@ package com.habit.app.ui.screens.inbox
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.habit.app.data.db.TaskEntity
 import com.habit.app.data.db.TaskWithDetails
 import com.habit.app.data.repo.TaskRepository
+import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.domain.TaskValidator
 import com.habit.app.domain.TimelineBuilder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -46,8 +49,38 @@ class InboxViewModel(
             initialValue = InboxUiState()
         )
 
+    private val _quickAddText = MutableStateFlow("")
+    val quickAddText: StateFlow<String> = _quickAddText.asStateFlow()
+
     private val _scheduleSheetState = MutableStateFlow<ScheduleSheetState?>(null)
     val scheduleSheetState: StateFlow<ScheduleSheetState?> = _scheduleSheetState.asStateFlow()
+
+    fun updateQuickAddText(text: String) {
+        _quickAddText.value = text
+    }
+
+    fun submitQuickAdd(colorHex: String = TaskValidator.DEFAULT_COLOR_HEX) {
+        val trimmed = _quickAddText.value.trim()
+        if (trimmed.isEmpty()) return
+        _quickAddText.value = ""
+        viewModelScope.launch {
+            taskRepository.saveTaskWithDetails(
+                TaskEntity(
+                    title = trimmed,
+                    iconKey = "task",
+                    colorHex = TaskValidator.sanitizeColorHex(colorHex),
+                    dateEpochDay = null,
+                    startMinuteOfDay = null,
+                    durationMinutes = 30,
+                    isCompleted = false,
+                    recurrenceRule = RecurrenceEngine.RULE_ONCE,
+                    recurrenceSeriesId = null,
+                    isSystemAnchor = false,
+                    createdAtMillis = System.currentTimeMillis()
+                )
+            )
+        }
+    }
 
     fun openScheduleSheet(details: TaskWithDetails) {
         val today = LocalDate.now()
@@ -102,12 +135,15 @@ class InboxViewModel(
     private suspend fun findOpenSlotForDate(date: LocalDate, durationMinutes: Int): Int {
         val now = LocalTime.now()
         val currentMinute = now.hour * 60 + now.minute
-        val dayTasks = taskRepository.observeTasksForDate(date.toEpochDay()).first()
+        val dayTasks = taskRepository.observeTasksForDateWithOvernight(date.toEpochDay()).first()
         return TimelineBuilder.findNextOpenSlot(
             selectedDate = date,
             tasks = dayTasks,
             currentMinuteOfDay = currentMinute,
-            desiredDurationMinutes = durationMinutes.coerceAtLeast(1)
+            desiredDurationMinutes = durationMinutes.coerceIn(
+                TaskValidator.MIN_DURATION_MINUTES,
+                TaskValidator.MAX_DURATION_MINUTES
+            )
         )
     }
 

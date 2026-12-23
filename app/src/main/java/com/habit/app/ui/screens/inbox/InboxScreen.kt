@@ -23,6 +23,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Notes
 import androidx.compose.material.icons.rounded.Add
@@ -36,6 +38,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,7 +49,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,8 +74,10 @@ fun InboxScreen(
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val quickAddText by viewModel.quickAddText.collectAsStateWithLifecycle()
     val scheduleSheetState by viewModel.scheduleSheetState.collectAsStateWithLifecycle()
     val colors = HabitTheme.colors
+    val focusManager = LocalFocusManager.current
     var completedExpanded by rememberSaveable { mutableStateOf(false) }
 
     Box(
@@ -102,6 +112,22 @@ fun InboxScreen(
                     )
                 }
             }
+
+            // Persistent 1-tap quick Inbox capture bar
+            QuickInboxCaptureBar(
+                value = quickAddText,
+                onValueChange = viewModel::updateQuickAddText,
+                onSubmit = {
+                    if (quickAddText.isNotBlank()) {
+                        viewModel.submitQuickAdd()
+                        focusManager.clearFocus()
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 12.dp)
+            )
 
             if (uiState.activeTasks.isEmpty() && uiState.completedTasks.isEmpty()) {
                 Box(
@@ -298,6 +324,78 @@ fun InboxScreen(
             onConfirm = viewModel::confirmSchedule,
             onDismiss = viewModel::dismissScheduleSheet
         )
+    }
+}
+
+@Composable
+private fun QuickInboxCaptureBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = HabitTheme.colors
+    val canSubmit = value.isNotBlank()
+
+    Surface(
+        color = colors.surfaceCard,
+        shape = RoundedCornerShape(18.dp),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 4.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            TextField(
+                value = value,
+                onValueChange = onValueChange,
+                placeholder = {
+                    Text(
+                        text = "Quick add to Inbox…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textSecondary
+                    )
+                },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences,
+                    imeAction = ImeAction.Done
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = { onSubmit() }
+                ),
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = Color.Transparent,
+                    unfocusedContainerColor = Color.Transparent,
+                    disabledContainerColor = Color.Transparent,
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent,
+                    disabledIndicatorColor = Color.Transparent,
+                    cursorColor = colors.accent
+                ),
+                modifier = Modifier.weight(1f)
+            )
+
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(if (canSubmit) colors.accent else colors.subtlePill)
+                    .clickable(enabled = canSubmit, onClick = onSubmit),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = "Quick add task",
+                    tint = if (canSubmit) colors.onAccent else colors.textSecondary,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
     }
 }
 

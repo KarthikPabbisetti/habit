@@ -11,6 +11,8 @@ import com.habit.app.data.db.TaskWithDetails
 import com.habit.app.domain.RecurrenceEditScope
 import com.habit.app.domain.RecurrenceEngine
 import com.habit.app.domain.SystemAnchorFactory
+import com.habit.app.domain.TaskScheduleMode
+import com.habit.app.domain.TaskValidator
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -20,12 +22,48 @@ import java.util.UUID
 class TaskRepository(
     private val taskDao: TaskDao,
     private val alertLogDao: ScheduledAlertLogDao,
-    private val onScheduleChanged: (() -> Unit)? = null
+    private val onScheduleChanged: (() -> Unit)? = null,
+    private val onCancelAlarmRequestCodes: ((List<Int>) -> Unit)? = null
 ) {
     private val materializeMutex = Mutex()
 
     private fun notifyScheduleChanged() {
         onScheduleChanged?.invoke()
+    }
+
+    private suspend fun cancelAndDeleteAlertLogsForTask(taskId: Long) {
+        val logs = alertLogDao.getLogsForTask(taskId)
+        val requestCodes = logs.map { it.requestCode }
+        if (requestCodes.isNotEmpty()) {
+            onCancelAlarmRequestCodes?.invoke(requestCodes)
+        }
+        alertLogDao.deleteLogsForTask(taskId)
+    }
+
+    private suspend fun cancelAndDeleteAlertLogsForSeriesFromDate(
+        seriesId: String,
+        fromEpochDay: Long
+    ) {
+        val requestCodes = alertLogDao.getRequestCodesForSeriesFromDate(seriesId, fromEpochDay)
+        if (requestCodes.isNotEmpty()) {
+            onCancelAlarmRequestCodes?.invoke(requestCodes)
+        }
+        alertLogDao.deleteLogsForSeriesFromDate(seriesId, fromEpochDay)
+    }
+
+    private suspend fun ensureNoDuplicateSeriesOccurrence(task: TaskEntity) {
+        val seriesId = task.recurrenceSeriesId ?: return
+        val epochDay = task.dateEpochDay ?: return
+        val conflictCount = taskDao.countSeriesRowsOnDate(
+            seriesId = seriesId,
+            dateEpochDay = epochDay,
+            excludeTaskId = task.id
+        )
+        if (conflictCount > 0) {
+            throw IllegalArgumentException(
+                "Duplicate recurring task occurrence for series '$seriesId' on epoch day $epochDay."
+            )
+        }
     }
 
     fun observeInboxUnreadCount(): Flow<Int> = taskDao.observeInboxUnreadCount()
@@ -34,6 +72,22 @@ class TaskRepository(
 
     fun observeTasksForDate(epochDay: Long): Flow<List<TaskWithDetails>> =
         taskDao.observeTasksForDate(epochDay)
+
+    fun observeTasksInRange(
+        startEpochDay: Long,
+        endEpochDay: Long
+    ): Flow<List<TaskWithDetails>> =
+        taskDao.observeTasksInRange(startEpochDay, endEpochDay)
+
+    /**
+     * Observes tasks across `[epochDay - 1, epochDay]` so overnight tasks spanning midnight
+     * can project cleanly into [epochDay] without duplicating database rows.
+     */
+    fun observeTasksForDateWithOvernight(epochDay: Long): Flow<List<TaskWithDetails>> =
+        taskDao.observeTasksInRange(
+            startEpochDay = epochDay - 1L,
+            endEpochDay = epochDay
+        )
 
     fun observeTaskColorDotsInRange(
         startEpochDay: Long,
@@ -52,14 +106,18 @@ class TaskRepository(
         subtasks: List<SubtaskEntity> = emptyList(),
         alerts: List<TaskAlertEntity> = emptyList()
     ): Long {
-        val sanitizedTask = task.copy(
-            durationMinutes = task.durationMinutes.coerceAtLeast(1)
-        )
-        return taskDao.upsertTaskWithDetails(
-            task = sanitizedTask,
+        val validatedTask = TaskValidator.validateAndNormalize(task)
+        ensureNoDuplicateSeriesOccurrence(validatedTask)
+        val savedId = taskDao.upsertTaskWithDetails(
+            task = validatedTask,
             subtasks = subtasks,
             alerts = alerts
-        ).also { notifyScheduleChanged() }
+        )
+        if (validatedTask.id != 0L && validatedTask.dateEpochDay == null) {
+            cancelAndDeleteAlertLogsForTask(savedId)
+        }
+        notifyScheduleChanged()
+        return savedId
     }
 
     suspend fun setTaskCompleted(taskId: Long, isCompleted: Boolean) {
@@ -80,19 +138,61 @@ class TaskRepository(
         dateEpochDay: Long,
         startMinuteOfDay: Int?
     ): Boolean {
-        val existing = taskDao.getTaskWithDetails(taskId) ?: return false
-        taskDao.updateTask(
-            existing.task.copy(
-                dateEpochDay = dateEpochDay,
-                startMinuteOfDay = startMinuteOfDay?.coerceIn(0, 1439)
-            )
+        val mode = if (startMinuteOfDay == null) TaskScheduleMode.ALL_DAY else TaskScheduleMode.TIMED
+        return convertTaskMode(
+            taskId = taskId,
+            mode = mode,
+            dateEpochDay = dateEpochDay,
+            startMinuteOfDay = startMinuteOfDay
         )
+    }
+
+    /**
+     * Moves a task to Inbox, atomically clearing `dateEpochDay`, `startMinuteOfDay`,
+     * recurrence fields, and canceling any pending alarms.
+     */
+    suspend fun moveToInbox(taskId: Long): Boolean =
+        convertTaskMode(
+            taskId = taskId,
+            mode = TaskScheduleMode.INBOX
+        )
+
+    /**
+     * Converts an existing task between [TaskScheduleMode.TIMED], [TaskScheduleMode.ALL_DAY],
+     * and [TaskScheduleMode.INBOX], clearing incompatible fields and validating invariants.
+     */
+    suspend fun convertTaskMode(
+        taskId: Long,
+        mode: TaskScheduleMode,
+        dateEpochDay: Long? = null,
+        startMinuteOfDay: Int? = null
+    ): Boolean {
+        val existing = taskDao.getTaskWithDetails(taskId) ?: return false
+        val targetDate = when (mode) {
+            TaskScheduleMode.INBOX -> null
+            TaskScheduleMode.ALL_DAY, TaskScheduleMode.TIMED -> dateEpochDay ?: existing.task.dateEpochDay
+        }
+        val targetStart = when (mode) {
+            TaskScheduleMode.INBOX, TaskScheduleMode.ALL_DAY -> null
+            TaskScheduleMode.TIMED -> startMinuteOfDay ?: existing.task.startMinuteOfDay
+        }
+        val converted = TaskValidator.normalizeForMode(
+            task = existing.task,
+            mode = mode,
+            dateEpochDay = targetDate,
+            startMinuteOfDay = targetStart
+        )
+        ensureNoDuplicateSeriesOccurrence(converted)
+        taskDao.updateTask(converted)
+        if (mode == TaskScheduleMode.INBOX) {
+            cancelAndDeleteAlertLogsForTask(taskId)
+        }
         notifyScheduleChanged()
         return true
     }
 
     suspend fun deleteTask(taskId: Long) {
-        alertLogDao.deleteLogsForTask(taskId)
+        cancelAndDeleteAlertLogsForTask(taskId)
         taskDao.deleteTaskById(taskId)
         notifyScheduleChanged()
     }
@@ -114,7 +214,7 @@ class TaskRepository(
             return
         }
 
-        alertLogDao.deleteLogsForSeriesFromDate(seriesId, dateEpochDay)
+        cancelAndDeleteAlertLogsForSeriesFromDate(seriesId, dateEpochDay)
         taskDao.deleteSeriesFromDate(seriesId, dateEpochDay)
         taskDao.stopSeriesBeforeDate(seriesId, dateEpochDay)
         notifyScheduleChanged()
@@ -135,74 +235,110 @@ class TaskRepository(
         horizonDays: Long = RecurrenceEngine.DEFAULT_HORIZON_DAYS,
         today: LocalDate = LocalDate.now()
     ): Long {
-        val sanitizedTask = task.copy(
-            durationMinutes = task.durationMinutes.coerceAtLeast(1)
-        )
+        // Assign a fresh seriesId only when creating a new recurring task with null seriesId
+        // (explicitly blank seriesIds are rejected by TaskValidator).
+        val preparedInput = if (
+            task.dateEpochDay != null &&
+            RecurrenceEngine.isRecurring(task.recurrenceRule.trim().uppercase()) &&
+            task.recurrenceSeriesId == null
+        ) {
+            task.copy(recurrenceSeriesId = UUID.randomUUID().toString())
+        } else {
+            task
+        }
+
+        val validatedTask = TaskValidator.validateAndNormalize(preparedInput)
 
         // New task creation
-        if (sanitizedTask.id == 0L) {
+        if (validatedTask.id == 0L) {
             val isScheduledRecurring =
-                sanitizedTask.dateEpochDay != null && RecurrenceEngine.isRecurring(sanitizedTask.recurrenceRule)
+                validatedTask.dateEpochDay != null && RecurrenceEngine.isRecurring(validatedTask.recurrenceRule)
             val toInsert = if (isScheduledRecurring) {
-                sanitizedTask.copy(
-                    recurrenceSeriesId = sanitizedTask.recurrenceSeriesId ?: UUID.randomUUID().toString()
-                )
+                validatedTask
             } else {
-                sanitizedTask.copy(
-                    recurrenceRule = if (sanitizedTask.dateEpochDay == null) {
-                        RecurrenceEngine.RULE_ONCE
-                    } else {
-                        sanitizedTask.recurrenceRule
-                    },
-                    recurrenceSeriesId = if (RecurrenceEngine.isRecurring(sanitizedTask.recurrenceRule)) {
-                        sanitizedTask.recurrenceSeriesId
-                    } else {
-                        null
-                    }
-                )
+                validatedTask.copy(recurrenceSeriesId = null)
             }
+            ensureNoDuplicateSeriesOccurrence(toInsert)
             val newId = taskDao.upsertTaskWithDetails(toInsert, subtasks, alerts)
             val seriesId = toInsert.recurrenceSeriesId
             val startEpochDay = toInsert.dateEpochDay
             if (isScheduledRecurring && seriesId != null && startEpochDay != null) {
                 val rangeEnd = maxOf(LocalDate.ofEpochDay(startEpochDay), today).plusDays(horizonDays)
-                materializeSeriesThrough(seriesId = seriesId, rangeStart = LocalDate.ofEpochDay(startEpochDay), rangeEnd = rangeEnd)
+                materializeSeriesThrough(
+                    seriesId = seriesId,
+                    rangeStart = LocalDate.ofEpochDay(startEpochDay),
+                    rangeEnd = rangeEnd
+                )
             }
             notifyScheduleChanged()
             return newId
         }
 
         // Editing an existing task
-        val original = taskDao.getTaskWithDetails(sanitizedTask.id)
-            ?: return taskDao.upsertTaskWithDetails(sanitizedTask, subtasks, alerts)
+        val original = taskDao.getTaskWithDetails(validatedTask.id)
+        if (original == null) {
+            ensureNoDuplicateSeriesOccurrence(validatedTask)
+            return taskDao.upsertTaskWithDetails(validatedTask, subtasks, alerts)
+                .also { notifyScheduleChanged() }
+        }
 
         val origSeriesId = original.task.recurrenceSeriesId
         val origDate = original.task.dateEpochDay
-        val wasRecurring = origSeriesId != null && origDate != null && RecurrenceEngine.isRecurring(original.task.recurrenceRule)
-        val nowRecurring = sanitizedTask.dateEpochDay != null && RecurrenceEngine.isRecurring(sanitizedTask.recurrenceRule)
+        val wasRecurring = origSeriesId != null && origDate != null &&
+            RecurrenceEngine.isRecurring(original.task.recurrenceRule)
+        val nowInbox = validatedTask.dateEpochDay == null
+        val nowRecurring = !nowInbox && RecurrenceEngine.isRecurring(validatedTask.recurrenceRule)
+
+        if (nowInbox) {
+            val inboxTask = TaskValidator.normalizeForMode(
+                task = validatedTask,
+                mode = TaskScheduleMode.INBOX
+            )
+            if (wasRecurring && scope == RecurrenceEditScope.THIS_AND_FUTURE) {
+                taskDao.stopSeriesBeforeDate(origSeriesId, origDate)
+                cancelAndDeleteAlertLogsForSeriesFromDate(origSeriesId, origDate + 1L)
+                taskDao.deleteSeriesAfterDate(origSeriesId, origDate)
+            }
+            cancelAndDeleteAlertLogsForTask(inboxTask.id)
+            return taskDao.upsertTaskWithDetails(inboxTask, subtasks, alerts)
+                .also { notifyScheduleChanged() }
+        }
 
         if (scope == RecurrenceEditScope.THIS_ONLY) {
-            val updatedTask = sanitizedTask.copy(
-                recurrenceSeriesId = if (nowRecurring) sanitizedTask.recurrenceSeriesId ?: origSeriesId else null
+            val updatedTask = TaskValidator.validateAndNormalize(
+                validatedTask.copy(
+                    recurrenceSeriesId = if (nowRecurring) {
+                        validatedTask.recurrenceSeriesId ?: origSeriesId
+                    } else {
+                        null
+                    }
+                )
             )
+            ensureNoDuplicateSeriesOccurrence(updatedTask)
             return taskDao.upsertTaskWithDetails(updatedTask, subtasks, alerts)
                 .also { notifyScheduleChanged() }
         }
 
         // Scope == THIS_AND_FUTURE
         if (!wasRecurring) {
-            // Converting ONCE -> recurring or editing a non-recurring task
             val assignedSeriesId = if (nowRecurring) {
-                origSeriesId ?: sanitizedTask.recurrenceSeriesId ?: UUID.randomUUID().toString()
+                origSeriesId ?: validatedTask.recurrenceSeriesId ?: UUID.randomUUID().toString()
             } else {
                 null
             }
-            val updated = sanitizedTask.copy(recurrenceSeriesId = assignedSeriesId)
+            val updated = TaskValidator.validateAndNormalize(
+                validatedTask.copy(recurrenceSeriesId = assignedSeriesId)
+            )
+            ensureNoDuplicateSeriesOccurrence(updated)
             val savedId = taskDao.upsertTaskWithDetails(updated, subtasks, alerts)
             if (nowRecurring && assignedSeriesId != null && updated.dateEpochDay != null) {
                 val anchorDate = LocalDate.ofEpochDay(updated.dateEpochDay)
                 val rangeEnd = maxOf(anchorDate, today).plusDays(horizonDays)
-                materializeSeriesThrough(seriesId = assignedSeriesId, rangeStart = anchorDate, rangeEnd = rangeEnd)
+                materializeSeriesThrough(
+                    seriesId = assignedSeriesId,
+                    rangeStart = anchorDate,
+                    rangeEnd = rangeEnd
+                )
             }
             notifyScheduleChanged()
             return savedId
@@ -210,25 +346,23 @@ class TaskRepository(
 
         // Was recurring & editing THIS_AND_FUTURE
         if (!nowRecurring) {
-            // Stopping recurrence from origDate onward
             taskDao.stopSeriesBeforeDate(origSeriesId, origDate)
-            alertLogDao.deleteLogsForSeriesFromDate(origSeriesId, origDate + 1L)
+            cancelAndDeleteAlertLogsForSeriesFromDate(origSeriesId, origDate + 1L)
             taskDao.deleteSeriesAfterDate(origSeriesId, origDate)
-            return taskDao.upsertTaskWithDetails(
-                sanitizedTask.copy(
+            val stopped = TaskValidator.validateAndNormalize(
+                validatedTask.copy(
                     recurrenceRule = RecurrenceEngine.RULE_ONCE,
                     recurrenceSeriesId = null
-                ),
-                subtasks,
-                alerts
-            ).also { notifyScheduleChanged() }
+                )
+            )
+            return taskDao.upsertTaskWithDetails(stopped, subtasks, alerts)
+                .also { notifyScheduleChanged() }
         }
 
-        val sameRuleAndDate = sanitizedTask.recurrenceRule == original.task.recurrenceRule &&
-            sanitizedTask.dateEpochDay == original.task.dateEpochDay
+        val sameRuleAndDate = validatedTask.recurrenceRule == original.task.recurrenceRule &&
+            validatedTask.dateEpochDay == original.task.dateEpochDay
 
         if (sameRuleAndDate) {
-            // In-place update across target + all future instances in this series
             val futureItems = taskDao.getTasksWithDetailsForSeriesFromDate(origSeriesId, origDate)
             val incompleteSubtasks = subtasks.mapIndexed { index, sub ->
                 sub.copy(id = 0L, taskId = 0L, isCompleted = false, sortOrder = index)
@@ -236,15 +370,17 @@ class TaskRepository(
             val clonedAlerts = alerts.map { it.copy(id = 0L, taskId = 0L) }
 
             futureItems.forEach { existingItem ->
-                val isTarget = existingItem.task.id == sanitizedTask.id
-                val updatedRow = existingItem.task.copy(
-                    title = sanitizedTask.title,
-                    iconKey = sanitizedTask.iconKey,
-                    colorHex = sanitizedTask.colorHex,
-                    startMinuteOfDay = sanitizedTask.startMinuteOfDay,
-                    durationMinutes = sanitizedTask.durationMinutes,
-                    notes = sanitizedTask.notes,
-                    recurrenceRule = sanitizedTask.recurrenceRule
+                val isTarget = existingItem.task.id == validatedTask.id
+                val updatedRow = TaskValidator.validateAndNormalize(
+                    existingItem.task.copy(
+                        title = validatedTask.title,
+                        iconKey = validatedTask.iconKey,
+                        colorHex = validatedTask.colorHex,
+                        startMinuteOfDay = validatedTask.startMinuteOfDay,
+                        durationMinutes = validatedTask.durationMinutes,
+                        notes = validatedTask.notes,
+                        recurrenceRule = validatedTask.recurrenceRule
+                    )
                 )
                 taskDao.upsertTaskWithDetails(
                     task = updatedRow,
@@ -253,22 +389,28 @@ class TaskRepository(
                 )
             }
             notifyScheduleChanged()
-            return sanitizedTask.id
+            return validatedTask.id
         } else {
-            // Rule or anchor date changed: stop old series before origDate, delete future rows, start a new series
             taskDao.stopSeriesBeforeDate(origSeriesId, origDate)
-            alertLogDao.deleteLogsForSeriesFromDate(origSeriesId, origDate + 1L)
+            cancelAndDeleteAlertLogsForSeriesFromDate(origSeriesId, origDate + 1L)
             taskDao.deleteSeriesAfterDate(origSeriesId, origDate)
 
             val newSeriesId = UUID.randomUUID().toString()
-            val updatedTarget = sanitizedTask.copy(recurrenceSeriesId = newSeriesId)
+            val updatedTarget = TaskValidator.validateAndNormalize(
+                validatedTask.copy(recurrenceSeriesId = newSeriesId)
+            )
+            ensureNoDuplicateSeriesOccurrence(updatedTarget)
             taskDao.upsertTaskWithDetails(updatedTarget, subtasks, alerts)
 
             val newStartEpochDay = updatedTarget.dateEpochDay
             if (newStartEpochDay != null) {
                 val anchorDate = LocalDate.ofEpochDay(newStartEpochDay)
                 val rangeEnd = maxOf(anchorDate, today).plusDays(horizonDays)
-                materializeSeriesThrough(seriesId = newSeriesId, rangeStart = anchorDate, rangeEnd = rangeEnd)
+                materializeSeriesThrough(
+                    seriesId = newSeriesId,
+                    rangeStart = anchorDate,
+                    rangeEnd = rangeEnd
+                )
             }
             notifyScheduleChanged()
             return updatedTarget.id
@@ -350,18 +492,26 @@ class TaskRepository(
             ?.map { it.copy(id = 0L, taskId = 0L) }
             .orEmpty()
 
+        var insertedCount = 0
         missingInstances.forEach { instance ->
+            val validated = TaskValidator.validateAndNormalize(instance)
+            val key = validated.recurrenceSeriesId?.let { sid ->
+                validated.dateEpochDay?.let { day -> sid to day }
+            }
+            if (key != null && key in existingKeys) return@forEach
+            ensureNoDuplicateSeriesOccurrence(validated)
             if (templateSubtasks.isEmpty() && templateAlerts.isEmpty()) {
-                taskDao.insertTask(instance)
+                taskDao.insertTask(validated)
             } else {
                 taskDao.upsertTaskWithDetails(
-                    task = instance,
+                    task = validated,
                     subtasks = templateSubtasks,
                     alerts = templateAlerts
                 )
             }
+            insertedCount++
         }
-        return missingInstances.size
+        return insertedCount
     }
 
     /**
@@ -373,17 +523,23 @@ class TaskRepository(
         fromEpochDay: Long = LocalDate.now().toEpochDay()
     ) {
         if (wakeUpMinuteOfDay != null) {
+            require(wakeUpMinuteOfDay in TaskValidator.MIN_START_MINUTE..TaskValidator.MAX_START_MINUTE) {
+                "wakeUpMinuteOfDay must be in ${TaskValidator.MIN_START_MINUTE}..${TaskValidator.MAX_START_MINUTE}, got $wakeUpMinuteOfDay."
+            }
             taskDao.updateSystemAnchorStartMinute(
                 title = SystemAnchorFactory.RISE_AND_SHINE_TITLE,
                 fromEpochDay = fromEpochDay,
-                newStartMinuteOfDay = wakeUpMinuteOfDay.coerceIn(0, 1439)
+                newStartMinuteOfDay = wakeUpMinuteOfDay
             )
         }
         if (sleepMinuteOfDay != null) {
+            require(sleepMinuteOfDay in TaskValidator.MIN_START_MINUTE..TaskValidator.MAX_START_MINUTE) {
+                "sleepMinuteOfDay must be in ${TaskValidator.MIN_START_MINUTE}..${TaskValidator.MAX_START_MINUTE}, got $sleepMinuteOfDay."
+            }
             taskDao.updateSystemAnchorStartMinute(
                 title = SystemAnchorFactory.WIND_DOWN_TITLE,
                 fromEpochDay = fromEpochDay,
-                newStartMinuteOfDay = sleepMinuteOfDay.coerceIn(0, 1439)
+                newStartMinuteOfDay = sleepMinuteOfDay
             )
         }
         notifyScheduleChanged()
@@ -399,17 +555,19 @@ class TaskRepository(
         nowMillis: Long = System.currentTimeMillis()
     ): Long? {
         val existing = taskDao.getTaskWithDetails(taskId) ?: return null
-        val copiedTask = existing.task.copy(
-            id = 0L,
-            dateEpochDay = targetDateEpochDay ?: existing.task.dateEpochDay,
-            isCompleted = false,
-            isSystemAnchor = false,
-            recurrenceSeriesId = if (existing.task.recurrenceRule != "ONCE") {
-                UUID.randomUUID().toString()
-            } else {
-                null
-            },
-            createdAtMillis = nowMillis
+        val copiedTask = TaskValidator.validateAndNormalize(
+            existing.task.copy(
+                id = 0L,
+                dateEpochDay = targetDateEpochDay ?: existing.task.dateEpochDay,
+                isCompleted = false,
+                isSystemAnchor = false,
+                recurrenceSeriesId = if (RecurrenceEngine.isRecurring(existing.task.recurrenceRule)) {
+                    UUID.randomUUID().toString()
+                } else {
+                    null
+                },
+                createdAtMillis = nowMillis
+            )
         )
         val copiedSubtasks = existing.subtasks
             .sortedBy { it.sortOrder }
@@ -445,7 +603,7 @@ class TaskRepository(
     }
 
     suspend fun deleteAlertLogsForTask(taskId: Long) {
-        alertLogDao.deleteLogsForTask(taskId)
+        cancelAndDeleteAlertLogsForTask(taskId)
     }
 
     /**
@@ -467,8 +625,11 @@ class TaskRepository(
             sleepMinuteOfDay = sleepMinuteOfDay,
             todayEpochDay = todayEpochDay,
             nowMillis = nowMillis
-        )
+        ).map { TaskValidator.validateAndNormalize(it) }
+
+        TaskValidator.assertNoDuplicateSeriesOccurrence(anchors)
         anchors.forEach { anchor ->
+            ensureNoDuplicateSeriesOccurrence(anchor)
             taskDao.insertTask(anchor)
         }
         if (horizonDays > 0L) {

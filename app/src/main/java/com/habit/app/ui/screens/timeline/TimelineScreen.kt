@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.EventAvailable
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.habit.app.data.db.TaskWithDetails
+import com.habit.app.domain.OvernightBadge
 import com.habit.app.domain.TimeFormatting
 import com.habit.app.domain.TimelineItem
 import com.habit.app.ui.components.MonthCalendarSheet
@@ -94,7 +96,18 @@ private sealed interface TimelineDisplayRow {
     val stableKey: String
 
     data class TaskRow(val item: TimelineItem.TaskItem) : TimelineDisplayRow {
-        override val stableKey: String = "task_${item.details.task.id}"
+        override val stableKey: String = "task_${item.details.task.id}_${item.overnightBadge.name}"
+    }
+
+    data class OverlapClusterRow(
+        val groupId: Int,
+        val items: List<TimelineItem.TaskItem>,
+        val startMinute: Int,
+        val endMinute: Int,
+        val isElapsed: Boolean,
+        val isActiveNow: Boolean
+    ) : TimelineDisplayRow {
+        override val stableKey: String = "overlap_${groupId}_${startMinute}_${endMinute}"
     }
 
     data class GapRow(val item: TimelineItem.FreeGapItem) : TimelineDisplayRow {
@@ -303,6 +316,24 @@ fun TimelineScreen(
                                     )
                                 }
 
+                                is TimelineDisplayRow.OverlapClusterRow -> {
+                                    OverlapClusterTimelineRow(
+                                        cluster = row,
+                                        showTopRail = !isFirst,
+                                        showBottomRail = !isLast,
+                                        topRailAccent = !prevIsCurrentTime &&
+                                            (prevRowElapsed || row.isElapsed || row.isActiveNow),
+                                        bottomRailAccent = row.isElapsed,
+                                        onTaskClick = onTaskClick,
+                                        onToggleComplete = { details ->
+                                            viewModel.toggleTaskCompleted(
+                                                taskId = details.task.id,
+                                                currentlyCompleted = details.task.isCompleted
+                                            )
+                                        }
+                                    )
+                                }
+
                                 is TimelineDisplayRow.GapRow -> {
                                     FreeGapTimelineRow(
                                         item = row.item,
@@ -476,9 +507,15 @@ private fun TaskTimelineRow(
     val colors = HabitTheme.colors
     val task = item.details.task
     val taskColor = parseHexColor(task.colorHex, colors.accent)
-    val isSolidBadge = item.isActiveNow || task.isSystemAnchor
+    val isElapsedUnfinished = item.isElapsed && !task.isCompleted
+    val isSolidBadge = (item.isActiveNow || task.isSystemAnchor) && !isElapsedUnfinished
     val mutedRailColor = colors.textSecondary.copy(alpha = 0.28f)
-    val completedAlpha = if (task.isCompleted) 0.55f else 1f
+    val contentAlpha = when {
+        task.isCompleted -> 0.55f
+        isElapsedUnfinished -> 0.88f
+        else -> 1f
+    }
+    val elapsedAmber = if (colors.isDark) Color(0xFFF59E0B) else Color(0xFFB45309)
     val totalSubtasks = item.details.subtasks.size
     val doneSubtasks = item.details.subtasks.count { it.isCompleted }
 
@@ -507,7 +544,11 @@ private fun TaskTimelineRow(
                     fontFeatureSettings = "tnum",
                     fontWeight = if (item.isActiveNow) FontWeight.Bold else FontWeight.Medium
                 ),
-                color = if (item.isActiveNow) colors.accent else colors.textSecondary,
+                color = when {
+                    item.isActiveNow -> colors.accent
+                    isElapsedUnfinished -> elapsedAmber
+                    else -> colors.textSecondary
+                },
                 modifier = Modifier.padding(end = 4.dp)
             )
         }
@@ -531,10 +572,22 @@ private fun TaskTimelineRow(
                     .size(40.dp)
                     .clip(CircleShape)
                     .background(
-                        if (isSolidBadge) {
-                            taskColor.copy(alpha = if (task.isCompleted) 0.65f else 1f)
+                        when {
+                            isSolidBadge -> taskColor.copy(alpha = if (task.isCompleted) 0.65f else 1f)
+                            task.isCompleted -> taskColor.copy(alpha = 0.12f)
+                            isElapsedUnfinished -> elapsedAmber.copy(alpha = 0.12f)
+                            else -> taskColor.copy(alpha = 0.18f)
+                        }
+                    )
+                    .then(
+                        if (isElapsedUnfinished) {
+                            Modifier.border(
+                                width = 1.dp,
+                                color = elapsedAmber.copy(alpha = 0.55f),
+                                shape = CircleShape
+                            )
                         } else {
-                            taskColor.copy(alpha = if (task.isCompleted) 0.12f else 0.18f)
+                            Modifier
                         }
                     ),
                 contentAlignment = Alignment.Center
@@ -542,7 +595,11 @@ private fun TaskTimelineRow(
                 Icon(
                     imageVector = TaskIcons.resolve(task.iconKey),
                     contentDescription = null,
-                    tint = if (isSolidBadge) contrastingForeground(taskColor) else taskColor,
+                    tint = when {
+                        isSolidBadge -> contrastingForeground(taskColor)
+                        isElapsedUnfinished -> elapsedAmber
+                        else -> taskColor
+                    },
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -555,29 +612,13 @@ private fun TaskTimelineRow(
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onTaskClick)
                 .padding(vertical = 12.dp, horizontal = 6.dp)
-                .alpha(completedAlpha)
+                .alpha(contentAlpha)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                val timeRangeText = "${TimeFormatting.formatCompact24Hour(item.startMinute)}–" +
-                    "${TimeFormatting.formatCompact24Hour(item.endMinute)} · " +
-                    TimeFormatting.formatGapDuration(task.durationMinutes)
-                Text(
-                    text = timeRangeText,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                    color = colors.textSecondary
-                )
-                if (task.recurrenceRule != "ONCE") {
-                    Icon(
-                        imageVector = Icons.Rounded.Repeat,
-                        contentDescription = "Recurring",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(13.dp)
-                    )
-                }
-            }
+            TaskMetaLine(
+                item = item,
+                isElapsedUnfinished = isElapsedUnfinished,
+                elapsedAmber = elapsedAmber
+            )
 
             Spacer(modifier = Modifier.height(2.dp))
 
@@ -643,7 +684,7 @@ private fun TaskTimelineRow(
                     .background(checkboxFill)
                     .border(
                         width = 2.dp,
-                        color = taskColor,
+                        color = if (isElapsedUnfinished) elapsedAmber else taskColor,
                         shape = CircleShape
                     ),
                 contentAlignment = Alignment.Center
@@ -660,6 +701,291 @@ private fun TaskTimelineRow(
         }
     }
 }
+
+@Composable
+private fun TaskMetaLine(
+    item: TimelineItem.TaskItem,
+    isElapsedUnfinished: Boolean,
+    elapsedAmber: Color
+) {
+    val colors = HabitTheme.colors
+    val task = item.details.task
+    val endLabel = formatProjectedEndMinute(item.endMinute)
+    val timeRangeText = "${TimeFormatting.formatCompact24Hour(item.startMinute)}–$endLabel · " +
+        TimeFormatting.formatGapDuration(task.durationMinutes)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = timeRangeText,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+            color = colors.textSecondary
+        )
+        if (item.overnightBadge != OvernightBadge.NONE) {
+            val badgeText = if (item.overnightBadge == OvernightBadge.CONTINUES_NEXT_DAY) "+1" else "-1"
+            Surface(
+                color = colors.accent.copy(alpha = 0.16f),
+                shape = RoundedCornerShape(6.dp)
+            ) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    color = colors.accent,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
+        }
+        if (isElapsedUnfinished) {
+            Surface(
+                color = elapsedAmber.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(6.dp)
+            ) {
+                Text(
+                    text = "Past",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = elapsedAmber,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
+        }
+        if (task.recurrenceRule != "ONCE") {
+            Icon(
+                imageVector = Icons.Rounded.Repeat,
+                contentDescription = "Recurring",
+                tint = colors.textSecondary,
+                modifier = Modifier.size(13.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun OverlapClusterTimelineRow(
+    cluster: TimelineDisplayRow.OverlapClusterRow,
+    showTopRail: Boolean,
+    showBottomRail: Boolean,
+    topRailAccent: Boolean,
+    bottomRailAccent: Boolean,
+    onTaskClick: (TaskWithDetails) -> Unit,
+    onToggleComplete: (TaskWithDetails) -> Unit
+) {
+    val colors = HabitTheme.colors
+    val mutedRailColor = colors.textSecondary.copy(alpha = 0.28f)
+    val overlapTone = if (colors.isDark) Color(0xFFF59E0B) else Color(0xFFB45309)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(IntrinsicSize.Min),
+        verticalAlignment = Alignment.Top
+    ) {
+        // Left column: cluster start timestamp
+        Box(
+            modifier = Modifier
+                .width(52.dp)
+                .padding(top = 14.dp),
+            contentAlignment = Alignment.CenterEnd
+        ) {
+            Text(
+                text = TimeFormatting.formatCompact24Hour(cluster.startMinute),
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFeatureSettings = "tnum",
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = overlapTone,
+                modifier = Modifier.padding(end = 4.dp)
+            )
+        }
+
+        // Center column: vertical dashed rail + overlap node
+        Box(
+            modifier = Modifier
+                .width(48.dp)
+                .fillMaxHeight(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            VerticalDashedRail(
+                showTop = showTopRail,
+                showBottom = showBottomRail,
+                topColor = if (topRailAccent) colors.accent else mutedRailColor,
+                bottomColor = if (bottomRailAccent) colors.accent else mutedRailColor
+            )
+            Box(
+                modifier = Modifier
+                    .padding(top = 10.dp)
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(overlapTone.copy(alpha = 0.16f))
+                    .border(1.5.dp, overlapTone.copy(alpha = 0.6f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Layers,
+                    contentDescription = "${cluster.items.size} overlapping tasks",
+                    tint = overlapTone,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // Grouped overlap container
+        Surface(
+            color = overlapTone.copy(alpha = if (colors.isDark) 0.10f else 0.06f),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .weight(1f)
+                .padding(vertical = 4.dp)
+                .border(
+                    width = 1.dp,
+                    color = overlapTone.copy(alpha = 0.35f),
+                    shape = RoundedCornerShape(16.dp)
+                )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${TimeFormatting.formatCompact24Hour(cluster.startMinute)}–${formatProjectedEndMinute(cluster.endMinute)}",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = "tnum",
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = overlapTone
+                    )
+                    Surface(
+                        color = overlapTone.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text(
+                            text = "${cluster.items.size} overlapping",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = overlapTone,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
+                cluster.items.forEachIndexed { idx, item ->
+                    val task = item.details.task
+                    val taskColor = parseHexColor(task.colorHex, colors.accent)
+                    val isElapsedUnfinished = item.isElapsed && !task.isCompleted
+                    val checkboxFill by animateColorAsState(
+                        targetValue = if (task.isCompleted) taskColor else Color.Transparent,
+                        animationSpec = tween(180),
+                        label = "cluster_checkbox_fill_${task.id}"
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceCard)
+                            .clickable { onTaskClick(item.details) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .alpha(
+                                when {
+                                    task.isCompleted -> 0.55f
+                                    isElapsedUnfinished -> 0.88f
+                                    else -> 1f
+                                }
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isElapsedUnfinished) overlapTone.copy(alpha = 0.12f)
+                                    else taskColor.copy(alpha = 0.18f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = TaskIcons.resolve(task.iconKey),
+                                contentDescription = null,
+                                tint = if (isElapsedUnfinished) overlapTone else taskColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            TaskMetaLine(
+                                item = item,
+                                isElapsedUnfinished = isElapsedUnfinished,
+                                elapsedAmber = overlapTone
+                            )
+                            Text(
+                                text = task.title,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    textDecoration = if (task.isCompleted) TextDecoration.LineThrough else TextDecoration.None
+                                ),
+                                color = colors.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable { onToggleComplete(item.details) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(checkboxFill)
+                                    .border(
+                                        width = 2.dp,
+                                        color = if (isElapsedUnfinished) overlapTone else taskColor,
+                                        shape = CircleShape
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (task.isCompleted) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Completed",
+                                        tint = contrastingForeground(taskColor),
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (idx < cluster.items.lastIndex) {
+                        Spacer(modifier = Modifier.height(1.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatProjectedEndMinute(endMinute: Int): String =
+    if (endMinute >= TimeFormatting.MINUTES_PER_DAY) "24:00" else TimeFormatting.formatCompact24Hour(endMinute)
 
 @Composable
 private fun FreeGapTimelineRow(
@@ -1089,33 +1415,76 @@ private fun buildDisplayRows(
     currentMinuteOfDay: Int
 ): List<TimelineDisplayRow> {
     if (items.isEmpty()) return emptyList()
-    if (!isViewingToday) {
-        return items.map { item ->
-            when (item) {
-                is TimelineItem.TaskItem -> TimelineDisplayRow.TaskRow(item)
-                is TimelineItem.FreeGapItem -> TimelineDisplayRow.GapRow(item)
+
+    val groupedRows = mutableListOf<TimelineDisplayRow>()
+    var index = 0
+    while (index < items.size) {
+        val current = items[index]
+        if (current is TimelineItem.TaskItem && current.overlapGroupId != null) {
+            val groupId = current.overlapGroupId
+            val clusterItems = mutableListOf<TimelineItem.TaskItem>()
+            while (index < items.size) {
+                val candidate = items[index]
+                if (candidate is TimelineItem.TaskItem && candidate.overlapGroupId == groupId) {
+                    clusterItems.add(candidate)
+                    index++
+                } else {
+                    break
+                }
             }
+            val startMin = clusterItems.minOf { it.startMinute }
+            val endMin = clusterItems.maxOf { it.endMinute }
+            groupedRows.add(
+                TimelineDisplayRow.OverlapClusterRow(
+                    groupId = groupId,
+                    items = clusterItems,
+                    startMinute = startMin,
+                    endMinute = endMin,
+                    isElapsed = clusterItems.all { it.isElapsed },
+                    isActiveNow = clusterItems.any { it.isActiveNow }
+                )
+            )
+        } else {
+            groupedRows.add(
+                when (current) {
+                    is TimelineItem.TaskItem -> TimelineDisplayRow.TaskRow(current)
+                    is TimelineItem.FreeGapItem -> TimelineDisplayRow.GapRow(current)
+                }
+            )
+            index++
         }
+    }
+
+    if (!isViewingToday) {
+        return groupedRows
     }
 
     val rows = mutableListOf<TimelineDisplayRow>()
     var markerInserted = false
 
-    for (item in items) {
-        if (!markerInserted && currentMinuteOfDay < item.startMinute) {
+    for (row in groupedRows) {
+        val rowStart = when (row) {
+            is TimelineDisplayRow.TaskRow -> row.item.startMinute
+            is TimelineDisplayRow.OverlapClusterRow -> row.startMinute
+            is TimelineDisplayRow.GapRow -> row.item.startMinute
+            is TimelineDisplayRow.CurrentTimeRow -> row.minuteOfDay
+        }
+        val rowEnd = when (row) {
+            is TimelineDisplayRow.TaskRow -> row.item.endMinute
+            is TimelineDisplayRow.OverlapClusterRow -> row.endMinute
+            is TimelineDisplayRow.GapRow -> row.item.endMinute
+            is TimelineDisplayRow.CurrentTimeRow -> row.minuteOfDay
+        }
+
+        if (!markerInserted && currentMinuteOfDay < rowStart) {
             rows.add(TimelineDisplayRow.CurrentTimeRow(currentMinuteOfDay))
             markerInserted = true
         }
-        when (item) {
-            is TimelineItem.TaskItem -> rows.add(TimelineDisplayRow.TaskRow(item))
-            is TimelineItem.FreeGapItem -> {
-                if (!markerInserted && currentMinuteOfDay in item.startMinute until item.endMinute) {
-                    rows.add(TimelineDisplayRow.CurrentTimeRow(currentMinuteOfDay))
-                    markerInserted = true
-                }
-                rows.add(TimelineDisplayRow.GapRow(item))
-            }
+        if (row is TimelineDisplayRow.GapRow && !markerInserted && currentMinuteOfDay in rowStart until rowEnd) {
+            rows.add(TimelineDisplayRow.CurrentTimeRow(currentMinuteOfDay))
+            markerInserted = true
         }
+        rows.add(row)
     }
 
     if (!markerInserted) {
@@ -1132,6 +1501,7 @@ private fun isRowElapsed(
 ): Boolean {
     return when (row) {
         is TimelineDisplayRow.TaskRow -> row.item.isElapsed
+        is TimelineDisplayRow.OverlapClusterRow -> row.isElapsed
         is TimelineDisplayRow.GapRow -> row.item.isElapsed
         is TimelineDisplayRow.CurrentTimeRow -> isViewingToday && row.minuteOfDay <= currentMinuteOfDay
     }

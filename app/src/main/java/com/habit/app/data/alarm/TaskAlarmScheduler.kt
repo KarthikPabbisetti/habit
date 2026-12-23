@@ -122,6 +122,12 @@ class TaskAlarmScheduler(
         }
     }
 
+    fun cancelAlarms(requestCodes: List<Int>) {
+        requestCodes.distinct().forEach { requestCode ->
+            cancelPendingIntent(requestCode)
+        }
+    }
+
     private fun cancelPendingIntent(requestCode: Int) {
         val manager = alarmManager ?: return
         val intent = Intent(appContext, TaskAlarmReceiver::class.java).apply {

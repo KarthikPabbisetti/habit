@@ -119,7 +119,7 @@ class TaskEditorViewModel(
                 is TaskEditorLaunchRequest.Create -> {
                     val now = LocalTime.now()
                     val currentMinute = now.hour * 60 + now.minute
-                    val dayTasks = taskRepository.observeTasksForDate(request.date.toEpochDay()).first()
+                    val dayTasks = taskRepository.observeTasksForDateWithOvernight(request.date.toEpochDay()).first()
                     val suggestions = buildSuggestions(
                         date = request.date,
                         dayTasks = dayTasks,

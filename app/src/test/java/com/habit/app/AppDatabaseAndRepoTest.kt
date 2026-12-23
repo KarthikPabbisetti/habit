@@ -9,6 +9,9 @@ import com.habit.app.data.db.SubtaskEntity
 import com.habit.app.data.db.TaskAlertEntity
 import com.habit.app.data.db.TaskEntity
 import com.habit.app.data.repo.TaskRepository
+import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.domain.TaskScheduleMode
+import com.habit.app.domain.TaskValidator
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -356,5 +359,157 @@ class AppDatabaseAndRepoTest {
         // Delete remaining open inbox task -> unread drops to 0
         repository.deleteTask(idC)
         assertEquals(0, repository.observeInboxUnreadCount().first())
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun repositoryRejectsInboxTaskWithStartMinute() = runTest {
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Bad Inbox",
+                dateEpochDay = null,
+                startMinuteOfDay = 540,
+                createdAtMillis = 1L
+            )
+        )
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun repositoryRejectsRecurringInboxTask() = runTest {
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Bad Recurring Inbox",
+                dateEpochDay = null,
+                startMinuteOfDay = null,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "series-bad",
+                createdAtMillis = 1L
+            )
+        )
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun repositoryRejectsDuplicateSeriesDateRow() = runTest {
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Occurrence 1",
+                dateEpochDay = 20445L,
+                startMinuteOfDay = 540,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "dup-series",
+                createdAtMillis = 1L
+            )
+        )
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Occurrence 1 duplicate",
+                dateEpochDay = 20445L,
+                startMinuteOfDay = 600,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "dup-series",
+                createdAtMillis = 2L
+            )
+        )
+    }
+
+    @Test
+    fun repositoryClampsDurationAndSanitizesMalformedColorHex() = runTest {
+        val id = repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Marathon",
+                colorHex = "invalid-hex",
+                dateEpochDay = 20445L,
+                startMinuteOfDay = 600,
+                durationMinutes = 5000,
+                createdAtMillis = 1L
+            )
+        )
+        val loaded = repository.getTaskWithDetails(id)!!.task
+        assertEquals(1440, loaded.durationMinutes)
+        assertEquals(TaskValidator.DEFAULT_COLOR_HEX, loaded.colorHex)
+    }
+
+    @Test
+    fun moveToInboxClearsDateStartRecurrenceAndCancelsAlarms() = runTest {
+        val canceledCodes = mutableListOf<Int>()
+        val repoWithAlarmHook = TaskRepository(
+            taskDao = database.taskDao(),
+            alertLogDao = database.scheduledAlertLogDao(),
+            onCancelAlarmRequestCodes = { codes -> canceledCodes.addAll(codes) }
+        )
+        val taskId = repoWithAlarmHook.saveTaskWithDetails(
+            TaskEntity(
+                title = "Scheduled Recurring",
+                dateEpochDay = 20445L,
+                startMinuteOfDay = 600,
+                durationMinutes = 45,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "move-series",
+                createdAtMillis = 1L
+            )
+        )
+        repoWithAlarmHook.upsertAlertLogs(
+            listOf(
+                ScheduledAlertLogEntity(
+                    requestCode = 7771,
+                    taskId = taskId,
+                    taskTitle = "Scheduled Recurring",
+                    triggerAtMillis = 999_999L,
+                    label = "At start of task"
+                )
+            )
+        )
+
+        assertTrue(repoWithAlarmHook.moveToInbox(taskId))
+        val moved = repoWithAlarmHook.getTaskWithDetails(taskId)!!.task
+        assertNull(moved.dateEpochDay)
+        assertNull(moved.startMinuteOfDay)
+        assertEquals(RecurrenceEngine.RULE_ONCE, moved.recurrenceRule)
+        assertNull(moved.recurrenceSeriesId)
+        assertTrue(repoWithAlarmHook.getAlertLogsForTask(taskId).isEmpty())
+        assertEquals(listOf(7771), canceledCodes)
+
+        // Convert back to All-Day then Timed
+        assertTrue(
+            repoWithAlarmHook.convertTaskMode(
+                taskId = taskId,
+                mode = TaskScheduleMode.ALL_DAY,
+                dateEpochDay = 20446L
+            )
+        )
+        val allDay = repoWithAlarmHook.getTaskWithDetails(taskId)!!.task
+        assertEquals(20446L, allDay.dateEpochDay)
+        assertNull(allDay.startMinuteOfDay)
+
+        assertTrue(
+            repoWithAlarmHook.convertTaskMode(
+                taskId = taskId,
+                mode = TaskScheduleMode.TIMED,
+                dateEpochDay = 20446L,
+                startMinuteOfDay = 510
+            )
+        )
+        val timed = repoWithAlarmHook.getTaskWithDetails(taskId)!!.task
+        assertEquals(20446L, timed.dateEpochDay)
+        assertEquals(510, timed.startMinuteOfDay)
+    }
+
+    @Test
+    fun observeTasksForDateWithOvernightReturnsPreviousAndSelectedDays() = runTest {
+        val dayD = 20450L
+        repository.saveTaskWithDetails(
+            TaskEntity(title = "D-2", dateEpochDay = dayD - 2L, startMinuteOfDay = 600, createdAtMillis = 1L)
+        )
+        repository.saveTaskWithDetails(
+            TaskEntity(title = "D-1", dateEpochDay = dayD - 1L, startMinuteOfDay = 1380, durationMinutes = 120, createdAtMillis = 2L)
+        )
+        repository.saveTaskWithDetails(
+            TaskEntity(title = "D", dateEpochDay = dayD, startMinuteOfDay = 480, createdAtMillis = 3L)
+        )
+        repository.saveTaskWithDetails(
+            TaskEntity(title = "D+1", dateEpochDay = dayD + 1L, startMinuteOfDay = 480, createdAtMillis = 4L)
+        )
+
+        val window = repository.observeTasksForDateWithOvernight(dayD).first()
+        assertEquals(listOf("D-1", "D"), window.map { it.task.title })
     }
 }

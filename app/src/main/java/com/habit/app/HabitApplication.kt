@@ -36,7 +36,10 @@ class AppContainer(context: Context) {
         TaskRepository(
             taskDao = database.taskDao(),
             alertLogDao = database.scheduledAlertLogDao(),
-            onScheduleChanged = { requestAlarmSync() }
+            onScheduleChanged = { requestAlarmSync() },
+            onCancelAlarmRequestCodes = { requestCodes ->
+                alarmScheduler.cancelAlarms(requestCodes)
+            }
         )
     }
 

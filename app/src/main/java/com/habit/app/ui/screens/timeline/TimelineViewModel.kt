@@ -49,7 +49,7 @@ class TimelineViewModel(
     private val _currentMinuteOfDay = MutableStateFlow(currentMinuteNow())
 
     private val dayTasks = _selectedDate.flatMapLatest { date ->
-        taskRepository.observeTasksForDate(date.toEpochDay())
+        taskRepository.observeTasksForDateWithOvernight(date.toEpochDay())
     }
 
     private val weekColorDots = _visibleWeekStart.flatMapLatest { sunday ->
@@ -71,7 +71,10 @@ class TimelineViewModel(
         dayTasks,
         weekColorDots
     ) { state, tasks, dots ->
-        val allDay = tasks.filter { it.task.dateEpochDay != null && it.task.startMinuteOfDay == null }
+        val selectedEpochDay = state.selectedDate.toEpochDay()
+        val allDay = tasks.filter {
+            it.task.dateEpochDay == selectedEpochDay && it.task.startMinuteOfDay == null
+        }
         val items = TimelineBuilder.build(
             selectedDate = state.selectedDate,
             tasks = tasks,

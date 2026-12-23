@@ -6,16 +6,21 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.habit.app.data.backup.LocalBackupManager
 import com.habit.app.data.db.AppDatabase
+import com.habit.app.data.db.ScheduledAlertLogEntity
 import com.habit.app.data.db.SubtaskEntity
 import com.habit.app.data.db.TaskAlertEntity
 import com.habit.app.data.db.TaskEntity
 import com.habit.app.data.db.TaskWithDetails
 import com.habit.app.data.prefs.UserPreferences
 import com.habit.app.data.prefs.UserPreferencesRepository
+import com.habit.app.domain.TaskValidator
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -111,6 +116,9 @@ class LocalBackupManagerTest {
         val parsed = LocalBackupManager.parseFromJson(json)
 
         assertEquals(LocalBackupManager.FORMAT_VERSION, parsed.formatVersion)
+        assertEquals(LocalBackupManager.SCHEMA_VERSION, parsed.schemaVersion)
+        assertNotNull(parsed.sha256PayloadChecksum)
+        assertEquals(64, parsed.sha256PayloadChecksum!!.length)
         assertEquals(9999L, parsed.exportedAtMillis)
         assertEquals(prefs, parsed.preferences)
         assertEquals(2, parsed.tasks.size)
@@ -132,22 +140,223 @@ class LocalBackupManagerTest {
         LocalBackupManager.parseFromJson("""{"formatVersion": 99, "tasks": []}""")
     }
 
+    @Test(expected = IllegalArgumentException::class)
+    fun parseRejectsFutureSchemaVersion() {
+        LocalBackupManager.parseFromJson(
+            """{"formatVersion": 1, "schemaVersion": 99, "tasks": []}"""
+        )
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun parseRejectsCorruptedChecksum() {
+        val json = LocalBackupManager.serializeToJson(
+            preferences = UserPreferences(),
+            tasks = emptyList(),
+            exportedAtMillis = 100L
+        )
+        val obj = JSONObject(json)
+        obj.put(LocalBackupManager.FIELD_CHECKSUM, "0".repeat(64))
+        LocalBackupManager.parseFromJson(obj.toString(2))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun parseRejectsTamperedPayloadWithOriginalChecksum() {
+        val json = LocalBackupManager.serializeToJson(
+            preferences = UserPreferences(),
+            tasks = listOf(
+                TaskWithDetails(
+                    task = TaskEntity(id = 1L, title = "Original", createdAtMillis = 1L),
+                    subtasks = emptyList(),
+                    alerts = emptyList()
+                )
+            ),
+            exportedAtMillis = 100L
+        )
+        val obj = JSONObject(json)
+        obj.getJSONArray("tasks").getJSONObject(0).put("title", "Tampered")
+        LocalBackupManager.parseFromJson(obj.toString(2))
+    }
+
     @Test
-    fun importBackupReplacesDatabaseAndRestoresPreferences() = runTest {
+    fun parseSupportsLegacyV1BackupWithoutSchemaVersionOrChecksum() {
+        val legacyJson = """
+            {
+              "formatVersion": 1,
+              "exportedAtMillis": 500,
+              "preferences": {
+                "onboardingCompleted": true,
+                "wakeUpMinuteOfDay": 480,
+                "sleepMinuteOfDay": 1320,
+                "accentColorHex": "bad-color"
+              },
+              "tasks": [
+                {
+                  "title": "Legacy Task",
+                  "colorHex": "nope",
+                  "dateEpochDay": null,
+                  "startMinuteOfDay": null,
+                  "durationMinutes": 30,
+                  "recurrenceRule": "ONCE"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = LocalBackupManager.parseFromJson(legacyJson)
+        assertEquals(1, parsed.tasks.size)
+        assertEquals(TaskValidator.DEFAULT_COLOR_HEX, parsed.preferences.accentColorHex)
+        assertEquals(TaskValidator.DEFAULT_COLOR_HEX, parsed.tasks.single().task.colorHex)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun parseRejectsDanglingSubtaskForeignKey() {
+        val json = LocalBackupManager.serializeToJson(
+            preferences = UserPreferences(),
+            tasks = listOf(
+                TaskWithDetails(
+                    task = TaskEntity(id = 1L, title = "Parent", createdAtMillis = 1L),
+                    subtasks = listOf(SubtaskEntity(taskId = 999L, title = "Orphan", sortOrder = 0)),
+                    alerts = emptyList()
+                )
+            )
+        )
+        LocalBackupManager.parseFromJson(json)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun parseRejectsOutOfRangeStartMinute() {
+        val json = LocalBackupManager.serializeToJson(
+            preferences = UserPreferences(),
+            tasks = listOf(
+                TaskWithDetails(
+                    task = TaskEntity(
+                        id = 1L,
+                        title = "Bad Minute",
+                        dateEpochDay = 20441L,
+                        startMinuteOfDay = 1500,
+                        createdAtMillis = 1L
+                    ),
+                    subtasks = emptyList(),
+                    alerts = emptyList()
+                )
+            )
+        )
+        LocalBackupManager.parseFromJson(json)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun parseRejectsDuplicateRecurringSeriesDate() {
+        val json = LocalBackupManager.serializeToJson(
+            preferences = UserPreferences(),
+            tasks = listOf(
+                TaskWithDetails(
+                    task = TaskEntity(
+                        id = 1L,
+                        title = "Dup A",
+                        dateEpochDay = 20441L,
+                        startMinuteOfDay = 540,
+                        recurrenceRule = "DAILY",
+                        recurrenceSeriesId = "s-dup",
+                        createdAtMillis = 1L
+                    ),
+                    subtasks = emptyList(),
+                    alerts = emptyList()
+                ),
+                TaskWithDetails(
+                    task = TaskEntity(
+                        id = 2L,
+                        title = "Dup B",
+                        dateEpochDay = 20441L,
+                        startMinuteOfDay = 600,
+                        recurrenceRule = "DAILY",
+                        recurrenceSeriesId = "s-dup",
+                        createdAtMillis = 2L
+                    ),
+                    subtasks = emptyList(),
+                    alerts = emptyList()
+                )
+            )
+        )
+        LocalBackupManager.parseFromJson(json)
+    }
+
+    @Test
+    fun corruptedBackupAbortLeavesExistingRoomDataUntouched() = runTest {
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { tempFolder.newFile("abort_prefs.preferences_pb") }
+        )
+        val prefsRepo = UserPreferencesRepository(dataStore)
+        val existingId = database.taskDao().insertTask(
+            TaskEntity(
+                title = "Keep Me",
+                dateEpochDay = 20440L,
+                startMinuteOfDay = 480,
+                durationMinutes = 30,
+                createdAtMillis = 1L
+            )
+        )
+        var canceledCalled = false
+        var reconciledCalled = false
+
+        val validJson = LocalBackupManager.serializeToJson(
+            preferences = UserPreferences(),
+            tasks = listOf(
+                TaskWithDetails(
+                    task = TaskEntity(id = 10L, title = "Should Never Land", createdAtMillis = 2L),
+                    subtasks = emptyList(),
+                    alerts = emptyList()
+                )
+            )
+        )
+        val corruptedObj = JSONObject(validJson).apply {
+            put(LocalBackupManager.FIELD_CHECKSUM, "f".repeat(64))
+        }
+
+        val failed = runCatching {
+            val parsed = LocalBackupManager.parseFromJson(corruptedObj.toString(2))
+            LocalBackupManager.importBackup(
+                backup = parsed,
+                database = database,
+                userPreferencesRepository = prefsRepo,
+                onCancelStaleAlarms = { canceledCalled = true },
+                onReconcileAlarms = { reconciledCalled = true }
+            )
+        }.isFailure
+
+        assertTrue(failed)
+        assertFalse(canceledCalled)
+        assertFalse(reconciledCalled)
+        val remaining = database.taskDao().getAllTasksWithDetails()
+        assertEquals(1, remaining.size)
+        assertEquals(existingId, remaining.single().task.id)
+        assertEquals("Keep Me", remaining.single().task.title)
+    }
+
+    @Test
+    fun importBackupReplacesDatabaseCancelsStaleAlarmsAndReconciles() = runTest {
         val dataStore = PreferenceDataStoreFactory.create(
             scope = backgroundScope,
             produceFile = { tempFolder.newFile("backup_prefs.preferences_pb") }
         )
         val prefsRepo = UserPreferencesRepository(dataStore)
 
-        // Seed existing row that should be replaced
-        database.taskDao().insertTask(
+        // Seed existing row & alert log that should be replaced and canceled
+        val oldTaskId = database.taskDao().insertTask(
             TaskEntity(
                 title = "Old Task",
                 dateEpochDay = 20440L,
                 startMinuteOfDay = 480,
                 durationMinutes = 30,
                 createdAtMillis = 1L
+            )
+        )
+        database.scheduledAlertLogDao().upsertLog(
+            ScheduledAlertLogEntity(
+                requestCode = 4242,
+                taskId = oldTaskId,
+                taskTitle = "Old Task",
+                triggerAtMillis = 123_456L,
+                label = "At start of task"
             )
         )
 
@@ -186,10 +395,15 @@ class LocalBackupManagerTest {
             )
         )
 
+        val canceledCodes = mutableListOf<Int>()
+        var reconciled = false
+
         LocalBackupManager.importBackup(
             backup = LocalBackupManager.parseFromJson(backupJson),
             database = database,
-            userPreferencesRepository = prefsRepo
+            userPreferencesRepository = prefsRepo,
+            onCancelStaleAlarms = { codes -> canceledCodes.addAll(codes) },
+            onReconcileAlarms = { reconciled = true }
         )
 
         val allTasks = database.taskDao().getAllTasksWithDetails()
@@ -198,5 +412,7 @@ class LocalBackupManagerTest {
         assertEquals(1, allTasks.single().subtasks.size)
         assertEquals(1, allTasks.single().alerts.size)
         assertEquals(targetPrefs, prefsRepo.preferencesFlow.first())
+        assertEquals(listOf(4242), canceledCodes)
+        assertTrue(reconciled)
     }
 }

@@ -68,6 +68,23 @@ interface TaskDao {
         """
         SELECT * FROM tasks
         WHERE dateEpochDay BETWEEN :startEpochDay AND :endEpochDay
+        ORDER BY
+            dateEpochDay ASC,
+            CASE WHEN startMinuteOfDay IS NULL THEN 0 ELSE 1 END ASC,
+            startMinuteOfDay ASC,
+            createdAtMillis ASC
+        """
+    )
+    fun observeTasksInRange(
+        startEpochDay: Long,
+        endEpochDay: Long
+    ): Flow<List<TaskWithDetails>>
+
+    @Transaction
+    @Query(
+        """
+        SELECT * FROM tasks
+        WHERE dateEpochDay BETWEEN :startEpochDay AND :endEpochDay
         ORDER BY dateEpochDay ASC, startMinuteOfDay ASC
         """
     )
@@ -126,6 +143,20 @@ interface TaskDao {
         """
     )
     suspend fun getRecurringSeriesRows(seriesId: String): List<TaskEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM tasks
+        WHERE recurrenceSeriesId = :seriesId
+          AND dateEpochDay = :dateEpochDay
+          AND id != :excludeTaskId
+        """
+    )
+    suspend fun countSeriesRowsOnDate(
+        seriesId: String,
+        dateEpochDay: Long,
+        excludeTaskId: Long
+    ): Int
 
     @Transaction
     @Query(
