@@ -243,7 +243,7 @@ fun ShiftRemainingSheet(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(50.dp)
+                        .heightIn(min = 50.dp)
                 ) {
                     Text(
                         text = "Cancel",
@@ -261,7 +261,7 @@ fun ShiftRemainingSheet(
                     ),
                     modifier = Modifier
                         .weight(1.6f)
-                        .height(50.dp)
+                        .heightIn(min = 50.dp)
                 ) {
                     Text(
                         text = if (selectedCount == 1) "Shift 1 task" else "Shift $selectedCount tasks",

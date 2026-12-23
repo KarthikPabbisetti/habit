@@ -106,6 +106,10 @@ class UserPreferencesRepository(
         dataStore.edit { it[Keys.ALARM_SNOOZE_MINUTES] = minutes.coerceIn(1, 120) }
     }
 
+    suspend fun setWidgetTodayOnly(enabled: Boolean) {
+        dataStore.edit { it[Keys.WIDGET_TODAY_ONLY] = enabled }
+    }
+
     private fun mapPreferences(prefs: Preferences): UserPreferences {
         return UserPreferences(
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
@@ -125,7 +129,8 @@ class UserPreferencesRepository(
             allDayAlertMinuteOfDay = prefs[Keys.ALL_DAY_ALERT_MINUTE_OF_DAY]
                 ?: UserPreferences.DEFAULT_ALL_DAY_ALERT_MINUTE,
             alarmSnoozeMinutes = (prefs[Keys.ALARM_SNOOZE_MINUTES]
-                ?: UserPreferences.DEFAULT_ALARM_SNOOZE_MINUTES).coerceIn(1, 120)
+                ?: UserPreferences.DEFAULT_ALARM_SNOOZE_MINUTES).coerceIn(1, 120),
+            widgetTodayOnly = prefs[Keys.WIDGET_TODAY_ONLY] ?: true
         )
     }
 
@@ -143,5 +148,6 @@ class UserPreferencesRepository(
         val ALL_DAY_ALERT_ENABLED = booleanPreferencesKey("all_day_alert_enabled")
         val ALL_DAY_ALERT_MINUTE_OF_DAY = intPreferencesKey("all_day_alert_minute_of_day")
         val ALARM_SNOOZE_MINUTES = intPreferencesKey("alarm_snooze_minutes")
+        val WIDGET_TODAY_ONLY = booleanPreferencesKey("widget_today_only")
     }
 }

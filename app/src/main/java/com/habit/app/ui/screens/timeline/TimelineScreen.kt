@@ -22,8 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -410,8 +409,6 @@ fun TimelineScreen(
             ),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .navigationBarsPadding()
-                .imePadding()
                 .padding(end = 20.dp, bottom = 20.dp)
                 .size(58.dp)
         ) {
@@ -1146,7 +1143,7 @@ private fun CurrentTimeMarkerRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(28.dp),
+            .heightIn(min = 28.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(

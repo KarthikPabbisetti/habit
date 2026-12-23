@@ -8,6 +8,7 @@ import com.habit.app.HabitApplication
 import com.habit.app.data.prefs.UserPreferences
 import com.habit.app.domain.AlertTriggerCalculator
 import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.widget.WidgetRefreshManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -58,6 +59,7 @@ class TaskAlarmReceiver : BroadcastReceiver() {
                             NotificationManagerCompat.from(context).cancel(requestCode)
                         }
                         container.alarmScheduler.syncAlarms()
+                        WidgetRefreshManager.requestCoalescedRefresh(context)
                     }
 
                     ACTION_SNOOZE -> {
@@ -104,6 +106,7 @@ class TaskAlarmReceiver : BroadcastReceiver() {
                             )
                         }
                         container.alarmScheduler.syncAlarms()
+                        WidgetRefreshManager.requestCoalescedRefresh(context)
                     }
 
                     else -> {
@@ -166,6 +169,7 @@ class TaskAlarmReceiver : BroadcastReceiver() {
                             today = today
                         )
                         container.alarmScheduler.syncAlarms(today = today)
+                        WidgetRefreshManager.refreshNow(context)
                     }
                 }
             } finally {

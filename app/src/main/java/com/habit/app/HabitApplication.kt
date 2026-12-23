@@ -9,6 +9,7 @@ import com.habit.app.data.db.AppDatabase
 import com.habit.app.data.prefs.UserPreferencesRepository
 import com.habit.app.data.repo.TaskRepository
 import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.widget.WidgetRefreshManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -47,6 +48,7 @@ class AppContainer(context: Context) {
     }
 
     fun requestAlarmSync() {
+        WidgetRefreshManager.requestCoalescedRefresh(appContext)
         appScope.launch {
             val today = LocalDate.now()
             taskRepository.materializeRecurringThrough(

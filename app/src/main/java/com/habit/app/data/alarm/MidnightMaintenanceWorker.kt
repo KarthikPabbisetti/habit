@@ -5,6 +5,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.habit.app.HabitApplication
 import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.widget.WidgetRefreshManager
 import java.time.LocalDate
 
 class MidnightMaintenanceWorker(
@@ -21,6 +22,7 @@ class MidnightMaintenanceWorker(
                 today = today
             )
             container.alarmScheduler.syncAlarms(today = today)
+            WidgetRefreshManager.refreshNow(applicationContext)
             Result.success()
         } catch (_: Exception) {
             Result.retry()

@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import com.habit.app.HabitApplication
 import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.widget.WidgetRefreshManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -33,6 +34,7 @@ class BootRescheduleReceiver : BroadcastReceiver() {
                 )
                 container.alarmScheduler.syncAlarms(today = today)
                 TaskAlarmScheduler.scheduleMidnightMaintenance(context)
+                WidgetRefreshManager.refreshNow(context)
             } finally {
                 pendingResult.finish()
             }

@@ -1,5 +1,6 @@
 package com.habit.app
 
+import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -77,6 +78,7 @@ import com.habit.app.ui.screens.timeline.TimelineSnackbarEvent
 import com.habit.app.ui.screens.timeline.TimelineViewModel
 import com.habit.app.ui.theme.HabitPalette
 import com.habit.app.ui.theme.HabitTheme
+import com.habit.app.widget.TodayTimelineWidget
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -92,9 +94,13 @@ enum class HabitTab(
 }
 
 class MainActivity : ComponentActivity() {
+    private val openQuickAddSignal = mutableStateOf(false)
+    private val openTimelineSignal = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        consumeWidgetDeepLink(intent)
 
         val container = (application as HabitApplication).container
 
@@ -158,11 +164,33 @@ class MainActivity : ComponentActivity() {
                             },
                             onReconcileAlarmsNow = {
                                 container.alarmScheduler.syncAlarms()
-                            }
+                            },
+                            openQuickAddRequest = openQuickAddSignal.value,
+                            onOpenQuickAddConsumed = { openQuickAddSignal.value = false },
+                            openTimelineRequest = openTimelineSignal.value,
+                            onOpenTimelineConsumed = { openTimelineSignal.value = false }
                         )
                     }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeWidgetDeepLink(intent)
+    }
+
+    private fun consumeWidgetDeepLink(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(TodayTimelineWidget.EXTRA_OPEN_QUICK_ADD, false)) {
+            openQuickAddSignal.value = true
+            intent.removeExtra(TodayTimelineWidget.EXTRA_OPEN_QUICK_ADD)
+        }
+        if (intent.getBooleanExtra(TodayTimelineWidget.EXTRA_OPEN_TIMELINE, false)) {
+            openTimelineSignal.value = true
+            intent.removeExtra(TodayTimelineWidget.EXTRA_OPEN_TIMELINE)
         }
     }
 }
@@ -176,7 +204,11 @@ fun HabitMainShell(
     userPreferencesRepository: UserPreferencesRepository,
     onRequestAlarmSync: () -> Unit,
     onCancelStaleAlarms: (List<Int>) -> Unit = {},
-    onReconcileAlarmsNow: suspend () -> Unit = {}
+    onReconcileAlarmsNow: suspend () -> Unit = {},
+    openQuickAddRequest: Boolean = false,
+    onOpenQuickAddConsumed: () -> Unit = {},
+    openTimelineRequest: Boolean = false,
+    onOpenTimelineConsumed: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -201,6 +233,33 @@ fun HabitMainShell(
     var pendingRecurringDeleteTaskId by remember { mutableStateOf<Long?>(null) }
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(openTimelineRequest) {
+        if (openTimelineRequest) {
+            navController.navigate(HabitTab.TIMELINE.route) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = true
+                }
+                launchSingleTop = true
+                restoreState = true
+            }
+            onOpenTimelineConsumed()
+        }
+    }
+
+    LaunchedEffect(openQuickAddRequest) {
+        if (openQuickAddRequest) {
+            navController.navigate(HabitTab.TIMELINE.route) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = true
+                }
+                launchSingleTop = true
+                restoreState = true
+            }
+            editorRequest = TaskEditorLaunchRequest.Create(date = LocalDate.now())
+            onOpenQuickAddConsumed()
+        }
+    }
 
     LaunchedEffect(timelineViewModel) {
         timelineViewModel.snackbarEvents.collect { event ->

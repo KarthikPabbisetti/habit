@@ -19,7 +19,8 @@ data class UserPreferences(
     val defaultAlertBeforeMinutes: Int? = null,
     val allDayAlertEnabled: Boolean = true,
     val allDayAlertMinuteOfDay: Int = DEFAULT_ALL_DAY_ALERT_MINUTE,
-    val alarmSnoozeMinutes: Int = DEFAULT_ALARM_SNOOZE_MINUTES
+    val alarmSnoozeMinutes: Int = DEFAULT_ALARM_SNOOZE_MINUTES,
+    val widgetTodayOnly: Boolean = true
 ) {
     val durationPresets: List<Int>
         get() = DurationPresets.parseCsv(durationPresetsCsv)

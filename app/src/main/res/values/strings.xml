@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Habit</string>
+    <string name="widget_today_label">Habit Today</string>
+    <string name="widget_today_description">Absolute-time view of today\'s active and upcoming tasks</string>
 </resources>

@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -472,7 +473,7 @@ private fun WhatStepContent(
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(vertical = 16.dp)
-                .height(54.dp)
+                .heightIn(min = 54.dp)
         ) {
             Text(
                 text = "Continue",
@@ -972,7 +973,7 @@ private fun DetailsStepContent(
                     .navigationBarsPadding()
                     .imePadding()
                     .padding(horizontal = 20.dp, vertical = 14.dp)
-                    .height(54.dp)
+                    .heightIn(min = 54.dp)
             ) {
                 Text(
                     text = if (state.isEditMode) "Save Changes" else "Create Task",

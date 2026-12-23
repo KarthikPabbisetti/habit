@@ -537,7 +537,7 @@ fun PrivacyScreen(
                         textAlign = TextAlign.Center
                     )
                     Text(
-                        text = "Habit has zero internet permission. Your tasks, routines, notes, and backups never leave your device.",
+                        text = "Habit has zero internet, network-state, ad-ID, calendar, contacts, or location permissions, and disables Android cloud auto-backup (allowBackup=false). Your tasks, routines, notes, and manual SAF backups stay on your device.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.textSecondary,
                         textAlign = TextAlign.Center
@@ -557,13 +557,19 @@ fun PrivacyScreen(
                     PrivacyBulletRow(
                         icon = Icons.Rounded.Lock,
                         title = "Local Storage Only",
-                        description = "All planning data is stored exclusively inside Android Room & DataStore on your phone."
+                        description = "All planning data is stored exclusively inside Android Room & DataStore on your phone. Backups are only created when you explicitly export a local JSON file."
+                    )
+                    HorizontalDivider(color = colors.divider.copy(alpha = 0.7f))
+                    PrivacyBulletRow(
+                        icon = Icons.Rounded.Shield,
+                        title = "Exact Permissions Used",
+                        description = "POST_NOTIFICATIONS, SCHEDULE_EXACT_ALARM, and RECEIVE_BOOT_COMPLETED for reminders (plus WorkManager's WAKE_LOCK and FOREGROUND_SERVICE for periodic maintenance)."
                     )
                     HorizontalDivider(color = colors.divider.copy(alpha = 0.7f))
                     PrivacyBulletRow(
                         icon = Icons.Rounded.Block,
                         title = "Zero Analytics or Accounts",
-                        description = "No sign-ups, no cloud sync, no telemetry, and no third-party SDK trackers."
+                        description = "No INTERNET permission, no ACCESS_NETWORK_STATE, no AD_ID, no sign-ups, no cloud sync, and no telemetry."
                     )
                 }
             }

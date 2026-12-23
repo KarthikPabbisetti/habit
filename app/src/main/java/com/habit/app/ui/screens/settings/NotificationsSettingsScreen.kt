@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -694,10 +695,8 @@ fun ScheduledNotificationsScreen(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .imePadding()
                     .padding(horizontal = 20.dp, vertical = 14.dp)
-                    .height(52.dp)
+                    .heightIn(min = 52.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.NotificationsActive,
@@ -994,7 +993,7 @@ private fun AllDayTimePickerSheet(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .heightIn(min = 52.dp)
             ) {
                 Text(
                     text = "Save Alert Time",
