@@ -122,6 +122,9 @@ class TaskRepository(
 
     suspend fun setTaskCompleted(taskId: Long, isCompleted: Boolean) {
         taskDao.setTaskCompleted(taskId, isCompleted)
+        if (isCompleted) {
+            cancelAndDeleteAlertLogsForTask(taskId)
+        }
         notifyScheduleChanged()
     }
 

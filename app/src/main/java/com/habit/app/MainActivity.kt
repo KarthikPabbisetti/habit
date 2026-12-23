@@ -29,6 +29,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,6 +38,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -199,6 +203,18 @@ fun HabitMainShell(
     val pendingAlertLogs by remember {
         taskRepository.observePendingAlertLogs()
     }.collectAsStateWithLifecycle(initialValue = emptyList())
+
+    // Opportunistic rollover & 48h reminder reconciliation whenever the app foregrounds.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onRequestAlarmSync()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
@@ -365,6 +381,11 @@ fun HabitMainShell(
                         coroutineScope.launch {
                             userPreferencesRepository.setAllDayAlertMinuteOfDay(minute)
                             onRequestAlarmSync()
+                        }
+                    },
+                    onUpdateAlarmSnoozeMinutes = { minutes ->
+                        coroutineScope.launch {
+                            userPreferencesRepository.setAlarmSnoozeMinutes(minutes)
                         }
                     },
                     onResetDurationPresets = {

@@ -32,7 +32,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Alarm
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
@@ -40,10 +43,12 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -71,6 +76,8 @@ import com.habit.app.data.alarm.NotificationChannels
 import com.habit.app.data.db.ScheduledAlertLogEntity
 import com.habit.app.data.prefs.UserPreferences
 import com.habit.app.domain.AlertTriggerCalculator
+import com.habit.app.domain.ReminderHealthAdvisor
+import com.habit.app.domain.ReminderHealthStatus
 import com.habit.app.domain.TimeFormatting
 import com.habit.app.ui.components.TimeWheelPicker
 import com.habit.app.ui.theme.HabitTheme
@@ -90,6 +97,18 @@ fun openAppNotificationSettings(context: Context) {
     context.startActivity(intent)
 }
 
+fun openAppDetailsSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.parse("package:${context.packageName}")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        openAppNotificationSettings(context)
+    }
+}
+
 fun openExactAlarmSettings(context: Context) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
@@ -99,10 +118,10 @@ fun openExactAlarmSettings(context: Context) {
         try {
             context.startActivity(intent)
         } catch (_: Exception) {
-            openAppNotificationSettings(context)
+            openAppDetailsSettings(context)
         }
     } else {
-        openAppNotificationSettings(context)
+        openAppDetailsSettings(context)
     }
 }
 
@@ -163,6 +182,7 @@ fun NotificationsSettingsScreen(
     onUpdateDefaultAlertBefore15: (Boolean) -> Unit,
     onUpdateAllDayAlertEnabled: (Boolean) -> Unit,
     onUpdateAllDayAlertMinute: (Int) -> Unit,
+    onUpdateAlarmSnoozeMinutes: (Int) -> Unit,
     onOpenScheduledInspector: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -178,13 +198,28 @@ fun NotificationsSettingsScreen(
     var exactAlarmsAllowed by remember {
         mutableStateOf(NotificationChannels.canScheduleExactAlarms(context))
     }
+    var batteryUnrestricted by remember {
+        mutableStateOf(NotificationChannels.isIgnoringBatteryOptimizations(context))
+    }
     var showAllDayTimePicker by remember { mutableStateOf(false) }
+
+    val oemGuidance = remember {
+        ReminderHealthAdvisor.guidanceFor(
+            ReminderHealthAdvisor.detectOemProfile(Build.MANUFACTURER)
+        )
+    }
+    val healthStatus = ReminderHealthStatus(
+        notificationsGranted = notificationsAllowed,
+        exactAlarmsAllowed = exactAlarmsAllowed,
+        batteryUnrestricted = batteryUnrestricted
+    )
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 notificationsAllowed = NotificationChannels.hasNotificationPermission(context)
                 exactAlarmsAllowed = NotificationChannels.canScheduleExactAlarms(context)
+                batteryUnrestricted = NotificationChannels.isIgnoringBatteryOptimizations(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -226,43 +261,15 @@ fun NotificationsSettingsScreen(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            if (!exactAlarmsAllowed) {
-                ExactAlarmPermissionBanner(
-                    onEnableClick = { openExactAlarmSettings(context) }
-                )
-            }
-
-            // Permissions Section
-            Surface(
-                color = colors.surfaceCard,
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "Permissions",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.textPrimary
-                    )
-                    PermissionStatusRow(
-                        icon = Icons.Rounded.NotificationsActive,
-                        label = "Notifications",
-                        status = if (notificationsAllowed) "Allowed" else "Off",
-                        isGranted = notificationsAllowed,
-                        onClick = { openAppNotificationSettings(context) }
-                    )
-                    PermissionStatusRow(
-                        icon = Icons.Rounded.Alarm,
-                        label = "Exact Alarms",
-                        status = if (exactAlarmsAllowed) "Allowed" else "Fallback",
-                        isGranted = exactAlarmsAllowed,
-                        onClick = { openExactAlarmSettings(context) }
-                    )
-                }
-            }
+            // Honest Reminder Health Summary Card
+            ReminderHealthCard(
+                status = healthStatus,
+                oemTitle = oemGuidance.title,
+                oemSteps = oemGuidance.steps,
+                onNotificationsClick = { openAppNotificationSettings(context) },
+                onExactAlarmsClick = { openExactAlarmSettings(context) },
+                onBatteryClick = { openAppDetailsSettings(context) }
+            )
 
             // Default Alerts Section (Free)
             Surface(
@@ -361,7 +368,57 @@ fun NotificationsSettingsScreen(
                 }
             }
 
-            // Scheduled Notifications Inspector link
+            // Snooze Duration Selector
+            Surface(
+                color = colors.surfaceCard,
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                val snoozeChoices = listOf(5, 10, 15, 30)
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Snooze Duration",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = "Used by the Snooze action button on task reminders.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        snoozeChoices.forEach { minutes ->
+                            val selected = preferences.alarmSnoozeMinutes == minutes
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) colors.accent else colors.subtlePill)
+                                    .clickable { onUpdateAlarmSnoozeMinutes(minutes) }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "${minutes}m",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    color = if (selected) colors.onAccent else colors.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Scheduled Notifications Inspector link (secondary drill-down)
             Surface(
                 color = colors.surfaceCard,
                 shape = RoundedCornerShape(20.dp),
@@ -524,7 +581,7 @@ fun ScheduledNotificationsScreen(
                             color = colors.textPrimary
                         )
                         Text(
-                            text = "Add alerts to tasks for today or tomorrow and they will appear here.",
+                            text = "Add alerts to tasks within the next 48 hours and they will appear here.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.textSecondary
                         )
@@ -651,6 +708,131 @@ fun ScheduledNotificationsScreen(
                 Text(
                     text = "Send Test Notification",
                     style = MaterialTheme.typography.labelLarge
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReminderHealthCard(
+    status: ReminderHealthStatus,
+    oemTitle: String,
+    oemSteps: List<String>,
+    onNotificationsClick: () -> Unit,
+    onExactAlarmsClick: () -> Unit,
+    onBatteryClick: () -> Unit
+) {
+    val colors = HabitTheme.colors
+    val okColor = Color(0xFF1A8B64)
+    val warnColor = if (colors.isDark) Color(0xFFF59E0B) else Color(0xFFC28E00)
+    val tone = if (status.allHealthy) okColor else warnColor
+
+    Surface(
+        color = colors.surfaceCard,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(tone.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (status.allHealthy) {
+                                Icons.Rounded.CheckCircle
+                            } else {
+                                Icons.Rounded.HealthAndSafety
+                            },
+                            contentDescription = null,
+                            tint = tone,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = "Reminder Health",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = status.summaryLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tone
+                        )
+                    }
+                }
+            }
+
+            PermissionStatusRow(
+                icon = Icons.Rounded.NotificationsActive,
+                label = "Notifications (POST_NOTIFICATIONS)",
+                status = if (status.notificationsGranted) "Granted" else "Off",
+                isGranted = status.notificationsGranted,
+                onClick = onNotificationsClick
+            )
+            PermissionStatusRow(
+                icon = Icons.Rounded.Alarm,
+                label = "Exact Alarms",
+                status = if (status.exactAlarmsAllowed) "Allowed" else "Inexact fallback",
+                isGranted = status.exactAlarmsAllowed,
+                onClick = onExactAlarmsClick
+            )
+            PermissionStatusRow(
+                icon = Icons.Rounded.BatteryChargingFull,
+                label = "Battery Optimization",
+                status = if (status.batteryUnrestricted) "Unrestricted" else "Restricted",
+                isGranted = status.batteryUnrestricted,
+                onClick = onBatteryClick
+            )
+
+            Text(
+                text = "Reminders are reconciled over a rolling 48-hour window and follow your device mute and Do Not Disturb settings.",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.textSecondary
+            )
+
+            HorizontalDivider(color = colors.divider.copy(alpha = 0.7f))
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = oemTitle,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.textPrimary
+                )
+                oemSteps.forEachIndexed { idx, step ->
+                    Text(
+                        text = "${idx + 1}. $step",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = onBatteryClick,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Open App Info",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.accent
                 )
             }
         }

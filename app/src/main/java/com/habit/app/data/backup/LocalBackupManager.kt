@@ -371,6 +371,7 @@ object LocalBackupManager {
         userPreferencesRepository.setDefaultAlertBeforeMinutes(prefs.defaultAlertBeforeMinutes)
         userPreferencesRepository.setAllDayAlertEnabled(prefs.allDayAlertEnabled)
         userPreferencesRepository.setAllDayAlertMinuteOfDay(prefs.allDayAlertMinuteOfDay)
+        userPreferencesRepository.setAlarmSnoozeMinutes(prefs.alarmSnoozeMinutes)
 
         onReconcileAlarms?.invoke()
     }
@@ -417,6 +418,7 @@ object LocalBackupManager {
         }
         put("allDayAlertEnabled", prefs.allDayAlertEnabled)
         put("allDayAlertMinuteOfDay", prefs.allDayAlertMinuteOfDay)
+        put("alarmSnoozeMinutes", prefs.alarmSnoozeMinutes.coerceIn(1, 120))
     }
 
     private fun decodePreferences(obj: JSONObject): UserPreferences {
@@ -462,7 +464,11 @@ object LocalBackupManager {
                 obj.optInt("defaultAlertBeforeMinutes", 15).takeIf { it > 0 }
             },
             allDayAlertEnabled = obj.optBoolean("allDayAlertEnabled", true),
-            allDayAlertMinuteOfDay = allDayMinute
+            allDayAlertMinuteOfDay = allDayMinute,
+            alarmSnoozeMinutes = obj.optInt(
+                "alarmSnoozeMinutes",
+                UserPreferences.DEFAULT_ALARM_SNOOZE_MINUTES
+            ).coerceIn(1, 120)
         )
     }
 

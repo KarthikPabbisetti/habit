@@ -102,6 +102,10 @@ class UserPreferencesRepository(
         dataStore.edit { it[Keys.ALL_DAY_ALERT_MINUTE_OF_DAY] = minuteOfDay.coerceIn(0, 1439) }
     }
 
+    suspend fun setAlarmSnoozeMinutes(minutes: Int) {
+        dataStore.edit { it[Keys.ALARM_SNOOZE_MINUTES] = minutes.coerceIn(1, 120) }
+    }
+
     private fun mapPreferences(prefs: Preferences): UserPreferences {
         return UserPreferences(
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
@@ -119,7 +123,9 @@ class UserPreferencesRepository(
             defaultAlertBeforeMinutes = prefs[Keys.DEFAULT_ALERT_BEFORE_MINUTES],
             allDayAlertEnabled = prefs[Keys.ALL_DAY_ALERT_ENABLED] ?: true,
             allDayAlertMinuteOfDay = prefs[Keys.ALL_DAY_ALERT_MINUTE_OF_DAY]
-                ?: UserPreferences.DEFAULT_ALL_DAY_ALERT_MINUTE
+                ?: UserPreferences.DEFAULT_ALL_DAY_ALERT_MINUTE,
+            alarmSnoozeMinutes = (prefs[Keys.ALARM_SNOOZE_MINUTES]
+                ?: UserPreferences.DEFAULT_ALARM_SNOOZE_MINUTES).coerceIn(1, 120)
         )
     }
 
@@ -136,5 +142,6 @@ class UserPreferencesRepository(
         val DEFAULT_ALERT_BEFORE_MINUTES = intPreferencesKey("default_alert_before_minutes")
         val ALL_DAY_ALERT_ENABLED = booleanPreferencesKey("all_day_alert_enabled")
         val ALL_DAY_ALERT_MINUTE_OF_DAY = intPreferencesKey("all_day_alert_minute_of_day")
+        val ALARM_SNOOZE_MINUTES = intPreferencesKey("alarm_snooze_minutes")
     }
 }

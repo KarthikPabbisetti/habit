@@ -31,10 +31,10 @@ class TaskAlarmScheduler(
     private val syncMutex = Mutex()
 
     /**
-     * Recomputes all upcoming alarms for today & tomorrow, schedules deterministic
-     * PendingIntents (using `setExactAndAllowWhileIdle` with safe fallback to
-     * `setAndAllowWhileIdle`), cancels stale intents, and mirrors active entries into
-     * `scheduled_alert_logs`.
+     * Reconciles all upcoming alarms within a rolling 48-hour window (`now .. now + 48h`),
+     * preserving active snoozes for valid incomplete tasks, canceling stale PendingIntents
+     * via `FLAG_NO_CREATE | FLAG_IMMUTABLE`, and degrading cleanly to `setAndAllowWhileIdle()`
+     * when exact alarms are not permitted.
      */
     suspend fun syncAlarms(
         nowMillis: Long = System.currentTimeMillis(),
@@ -43,8 +43,8 @@ class TaskAlarmScheduler(
         NotificationChannels.ensureCreated(appContext)
         val prefs = userPreferencesRepository.preferencesFlow.first()
         val tasks = taskDao.getTasksWithDetailsInRange(
-            startEpochDay = today.toEpochDay(),
-            endEpochDay = today.plusDays(1).toEpochDay()
+            startEpochDay = today.toEpochDay() - 1L,
+            endEpochDay = today.toEpochDay() + 2L
         )
         val plannedAlarms = AlertTriggerCalculator.planAlarms(
             tasks = tasks,
@@ -53,13 +53,31 @@ class TaskAlarmScheduler(
             nowMillis = nowMillis
         )
 
+        val windowEndMillis = nowMillis + AlertTriggerCalculator.ROLLING_WINDOW_MILLIS
         val existingLogs = alertLogDao.getAllLogsOnce()
+        val activeTasksById = tasks
+            .map { it.task }
+            .filter { !it.isCompleted && it.dateEpochDay != null }
+            .associateBy { it.id }
+
+        val retainedSnoozeCodes = existingLogs
+            .filter { log ->
+                AlertTriggerCalculator.isSnoozeLog(log) &&
+                    !log.wasFired &&
+                    log.triggerAtMillis > nowMillis &&
+                    log.triggerAtMillis <= windowEndMillis &&
+                    log.taskId in activeTasksById
+            }
+            .map { it.requestCode }
+            .toSet()
+
         val plannedRequestCodes = plannedAlarms.map { it.requestCode }.toSet()
+        val keepCodes = plannedRequestCodes + retainedSnoozeCodes
 
         // Cancel & clear stale, canceled, or completed alarm entries
         val staleRequestCodes = existingLogs
             .map { it.requestCode }
-            .filter { it !in plannedRequestCodes }
+            .filter { it !in keepCodes }
         staleRequestCodes.forEach { requestCode ->
             cancelPendingIntent(requestCode)
         }
@@ -78,7 +96,34 @@ class TaskAlarmScheduler(
             alertLogDao.upsertLogs(plannedAlarms.map { it.toLogEntity() })
         }
 
-        plannedAlarms.size
+        plannedAlarms.size + retainedSnoozeCodes.size
+    }
+
+    /**
+     * Schedules a one-off snooze reminder for [taskId] at `nowMillis + snoozeMinutes`
+     * using a collision-safe `requestCode` logged in `scheduled_alert_logs`.
+     */
+    suspend fun scheduleSnooze(
+        taskId: Long,
+        snoozeMinutes: Int,
+        useAlarmSound: Boolean,
+        nowMillis: Long = System.currentTimeMillis()
+    ): PlannedAlarm? = syncMutex.withLock {
+        NotificationChannels.ensureCreated(appContext)
+        val task = taskDao.getTaskWithDetails(taskId)?.task ?: return@withLock null
+        val snoozeAlarm = AlertTriggerCalculator.planSnoozeAlarm(
+            task = task,
+            nowMillis = nowMillis,
+            snoozeMinutes = snoozeMinutes,
+            useAlarmSound = useAlarmSound
+        ) ?: return@withLock null
+
+        val manager = alarmManager
+        if (manager != null) {
+            scheduleSingleAlarm(manager, snoozeAlarm)
+        }
+        alertLogDao.upsertLog(snoozeAlarm.toLogEntity())
+        snoozeAlarm
     }
 
     private fun scheduleSingleAlarm(manager: AlarmManager, alarm: PlannedAlarm) {
@@ -90,6 +135,14 @@ class TaskAlarmScheduler(
             putExtra(TaskAlarmReceiver.EXTRA_LABEL, alarm.label)
             putExtra(TaskAlarmReceiver.EXTRA_USE_ALARM_SOUND, alarm.useAlarmSound)
             putExtra(TaskAlarmReceiver.EXTRA_IS_ALL_DAY, alarm.isAllDaySummary)
+            if (alarm.expectedDateEpochDay != null) {
+                putExtra(TaskAlarmReceiver.EXTRA_EXPECTED_DATE_EPOCH_DAY, alarm.expectedDateEpochDay)
+            }
+            putExtra(TaskAlarmReceiver.EXTRA_EXPECTED_CREATED_AT_MILLIS, alarm.expectedCreatedAtMillis)
+            putExtra(
+                TaskAlarmReceiver.EXTRA_EXPECTED_START_MINUTE,
+                alarm.expectedStartMinuteOfDay ?: TaskAlarmReceiver.NO_EXPECTED_START_MINUTE
+            )
         }
         val pendingIntent = PendingIntent.getBroadcast(
             appContext,
@@ -148,6 +201,11 @@ class TaskAlarmScheduler(
     companion object {
         private const val MIDNIGHT_WORK_NAME = "habit_midnight_maintenance"
 
+        /**
+         * Periodic maintenance insurance only — correctness does not depend on exact `00:00`
+         * execution because reconciliation also runs on task writes, reminder fires, foreground
+         * resume, boot, package replace, time/timezone changes, and exact-alarm permission updates.
+         */
         fun scheduleMidnightMaintenance(context: Context) {
             val now = ZonedDateTime.now()
             val nextMidnight = now.toLocalDate().plusDays(1).atStartOfDay(now.zone).plusMinutes(1)

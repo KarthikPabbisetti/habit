@@ -40,6 +40,7 @@ class UserPreferencesRepositoryTest {
         assertNull(prefs.defaultAlertBeforeMinutes)
         assertTrue(prefs.allDayAlertEnabled)
         assertEquals(540, prefs.allDayAlertMinuteOfDay)
+        assertEquals(10, prefs.alarmSnoozeMinutes)
     }
 
     @Test
@@ -57,6 +58,7 @@ class UserPreferencesRepositoryTest {
         repo.setThemeMode("dark")
         repo.setDefaultAlertBeforeMinutes(15)
         repo.setAllDayAlertMinuteOfDay(600)
+        repo.setAlarmSnoozeMinutes(15)
 
         var updated = repo.preferencesFlow.first()
         assertTrue(updated.onboardingCompleted)
@@ -66,6 +68,7 @@ class UserPreferencesRepositoryTest {
         assertEquals("DARK", updated.themeMode)
         assertEquals(15, updated.defaultAlertBeforeMinutes)
         assertEquals(600, updated.allDayAlertMinuteOfDay)
+        assertEquals(15, updated.alarmSnoozeMinutes)
 
         repo.setDefaultAlertBeforeMinutes(null)
         updated = repo.preferencesFlow.first()

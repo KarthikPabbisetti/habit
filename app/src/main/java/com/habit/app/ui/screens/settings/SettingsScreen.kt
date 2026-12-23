@@ -83,6 +83,7 @@ fun SettingsScreen(
     onUpdateDefaultAlertBefore15: (Boolean) -> Unit = {},
     onUpdateAllDayAlertEnabled: (Boolean) -> Unit = {},
     onUpdateAllDayAlertMinute: (Int) -> Unit = {},
+    onUpdateAlarmSnoozeMinutes: (Int) -> Unit = {},
     onResetDurationPresets: () -> Unit = {},
     onExportBackupJson: suspend () -> String = { "" },
     onImportBackup: suspend (HabitBackupData) -> Unit = {},
@@ -119,6 +120,7 @@ fun SettingsScreen(
                 onUpdateDefaultAlertBefore15 = onUpdateDefaultAlertBefore15,
                 onUpdateAllDayAlertEnabled = onUpdateAllDayAlertEnabled,
                 onUpdateAllDayAlertMinute = onUpdateAllDayAlertMinute,
+                onUpdateAlarmSnoozeMinutes = onUpdateAlarmSnoozeMinutes,
                 onOpenScheduledInspector = { subRoute = SettingsSubRoute.SCHEDULED_INSPECTOR },
                 onBack = { subRoute = SettingsSubRoute.ROOT }
             )

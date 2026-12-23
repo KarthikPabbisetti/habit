@@ -18,7 +18,8 @@ data class UserPreferences(
     val defaultAlertEnd: Boolean = false,
     val defaultAlertBeforeMinutes: Int? = null,
     val allDayAlertEnabled: Boolean = true,
-    val allDayAlertMinuteOfDay: Int = DEFAULT_ALL_DAY_ALERT_MINUTE
+    val allDayAlertMinuteOfDay: Int = DEFAULT_ALL_DAY_ALERT_MINUTE,
+    val alarmSnoozeMinutes: Int = DEFAULT_ALARM_SNOOZE_MINUTES
 ) {
     val durationPresets: List<Int>
         get() = DurationPresets.parseCsv(durationPresetsCsv)
@@ -27,6 +28,7 @@ data class UserPreferences(
         const val DEFAULT_WAKE_UP_MINUTE = 480 // 08:00 AM
         const val DEFAULT_SLEEP_MINUTE = 1320 // 10:00 PM
         const val DEFAULT_ALL_DAY_ALERT_MINUTE = 540 // 09:00 AM
+        const val DEFAULT_ALARM_SNOOZE_MINUTES = 10
         const val DEFAULT_DURATION_PRESETS_CSV = DurationPresets.DEFAULT_CSV
 
         const val THEME_MODE_SYSTEM = "SYSTEM"

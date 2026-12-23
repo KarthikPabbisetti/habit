@@ -8,10 +8,12 @@ import com.habit.app.data.alarm.TaskAlarmScheduler
 import com.habit.app.data.db.AppDatabase
 import com.habit.app.data.prefs.UserPreferencesRepository
 import com.habit.app.data.repo.TaskRepository
+import com.habit.app.domain.RecurrenceEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.time.LocalDate
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -45,7 +47,12 @@ class AppContainer(context: Context) {
 
     fun requestAlarmSync() {
         appScope.launch {
-            alarmScheduler.syncAlarms()
+            val today = LocalDate.now()
+            taskRepository.materializeRecurringThrough(
+                rangeEnd = today.plusDays(RecurrenceEngine.DEFAULT_HORIZON_DAYS),
+                today = today
+            )
+            alarmScheduler.syncAlarms(today = today)
         }
     }
 }

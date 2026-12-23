@@ -11,14 +11,17 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.habit.app.MainActivity
+import com.habit.app.domain.AlertTriggerCalculator
 
 object NotificationChannels {
     const val CHANNEL_TASK_REMINDERS = "task_reminders"
     const val CHANNEL_TASK_ALARMS = "task_alarms"
+    const val REMINDER_GROUP_KEY = "com.habit.app.REMINDERS"
 
     fun ensureCreated(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -44,7 +47,7 @@ object NotificationChannels {
             "Task Alarms",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "High-priority alarm sound alerts for important tasks"
+            description = "High-priority reminder sound alerts for important tasks"
             setSound(
                 RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
                 AudioAttributes.Builder()
@@ -80,6 +83,11 @@ object NotificationChannels {
         }
     }
 
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+        val powerManager = context.getSystemService(PowerManager::class.java) ?: return false
+        return powerManager.isIgnoringBatteryOptimizations(context.packageName)
+    }
+
     fun showTaskNotification(
         context: Context,
         notificationId: Int,
@@ -87,12 +95,17 @@ object NotificationChannels {
         title: String,
         body: String,
         useAlarmSound: Boolean,
-        includeMarkDoneAction: Boolean
+        includeMarkDoneAction: Boolean,
+        snoozeMinutes: Int = 10,
+        expectedDateEpochDay: Long? = null,
+        expectedCreatedAtMillis: Long = 0L,
+        expectedStartMinuteOfDay: Int? = null
     ) {
         ensureCreated(context)
         if (!hasNotificationPermission(context)) return
 
         val channelId = if (useAlarmSound) CHANNEL_TASK_ALARMS else CHANNEL_TASK_REMINDERS
+        val safeSnoozeMinutes = snoozeMinutes.coerceIn(1, 120)
         val openAppIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -108,9 +121,9 @@ object NotificationChannels {
             .setContentTitle(title)
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(
-                if (useAlarmSound) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER
-            )
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setGroup(REMINDER_GROUP_KEY)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
             .setAutoCancel(true)
             .setContentIntent(contentPendingIntent)
 
@@ -119,10 +132,18 @@ object NotificationChannels {
                 action = TaskAlarmReceiver.ACTION_MARK_DONE
                 putExtra(TaskAlarmReceiver.EXTRA_REQUEST_CODE, notificationId)
                 putExtra(TaskAlarmReceiver.EXTRA_TASK_ID, taskId)
+                if (expectedDateEpochDay != null) {
+                    putExtra(TaskAlarmReceiver.EXTRA_EXPECTED_DATE_EPOCH_DAY, expectedDateEpochDay)
+                }
+                putExtra(TaskAlarmReceiver.EXTRA_EXPECTED_CREATED_AT_MILLIS, expectedCreatedAtMillis)
+                putExtra(
+                    TaskAlarmReceiver.EXTRA_EXPECTED_START_MINUTE,
+                    expectedStartMinuteOfDay ?: TaskAlarmReceiver.NO_EXPECTED_START_MINUTE
+                )
             }
             val markDonePendingIntent = PendingIntent.getBroadcast(
                 context,
-                notificationId + 1_000_000,
+                AlertTriggerCalculator.computeMarkDoneActionRequestCode(notificationId),
                 markDoneIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -130,6 +151,33 @@ object NotificationChannels {
                 android.R.drawable.checkbox_on_background,
                 "Mark Done",
                 markDonePendingIntent
+            )
+
+            val snoozeIntent = Intent(context, TaskAlarmReceiver::class.java).apply {
+                action = TaskAlarmReceiver.ACTION_SNOOZE
+                putExtra(TaskAlarmReceiver.EXTRA_REQUEST_CODE, notificationId)
+                putExtra(TaskAlarmReceiver.EXTRA_TASK_ID, taskId)
+                putExtra(TaskAlarmReceiver.EXTRA_USE_ALARM_SOUND, useAlarmSound)
+                putExtra(TaskAlarmReceiver.EXTRA_SNOOZE_MINUTES, safeSnoozeMinutes)
+                if (expectedDateEpochDay != null) {
+                    putExtra(TaskAlarmReceiver.EXTRA_EXPECTED_DATE_EPOCH_DAY, expectedDateEpochDay)
+                }
+                putExtra(TaskAlarmReceiver.EXTRA_EXPECTED_CREATED_AT_MILLIS, expectedCreatedAtMillis)
+                putExtra(
+                    TaskAlarmReceiver.EXTRA_EXPECTED_START_MINUTE,
+                    expectedStartMinuteOfDay ?: TaskAlarmReceiver.NO_EXPECTED_START_MINUTE
+                )
+            }
+            val snoozePendingIntent = PendingIntent.getBroadcast(
+                context,
+                AlertTriggerCalculator.computeSnoozeActionRequestCode(notificationId),
+                snoozeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
+                android.R.drawable.ic_menu_recent_history,
+                "Snooze (+${safeSnoozeMinutes}m)",
+                snoozePendingIntent
             )
         }
 

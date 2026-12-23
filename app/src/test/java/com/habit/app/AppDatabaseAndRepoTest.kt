@@ -512,4 +512,47 @@ class AppDatabaseAndRepoTest {
         val window = repository.observeTasksForDateWithOvernight(dayD).first()
         assertEquals(listOf("D-1", "D"), window.map { it.task.title })
     }
+
+    @Test
+    fun completingTaskCancelsPendingAlarmLogsAndDuplicateCopiesNoAlertLogs() = runTest {
+        val canceledCodes = mutableListOf<Int>()
+        val repoWithAlarmHook = TaskRepository(
+            taskDao = database.taskDao(),
+            alertLogDao = database.scheduledAlertLogDao(),
+            onCancelAlarmRequestCodes = { codes -> canceledCodes.addAll(codes) }
+        )
+        val originalId = repoWithAlarmHook.saveTaskWithDetails(
+            TaskEntity(
+                title = "Exam Prep",
+                dateEpochDay = 20455L,
+                startMinuteOfDay = 540,
+                durationMinutes = 60,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "orig-exam-series",
+                createdAtMillis = 1000L
+            )
+        )
+        repoWithAlarmHook.upsertAlertLogs(
+            listOf(
+                ScheduledAlertLogEntity(
+                    requestCode = 8888,
+                    taskId = originalId,
+                    taskTitle = "Exam Prep",
+                    triggerAtMillis = 555_555L,
+                    label = "At start of task"
+                )
+            )
+        )
+
+        val duplicateId = repoWithAlarmHook.duplicateTask(originalId, nowMillis = 2000L)!!
+        val duplicateTask = repoWithAlarmHook.getTaskWithDetails(duplicateId)!!.task
+        assertTrue(duplicateId != originalId)
+        assertTrue(duplicateTask.recurrenceSeriesId != "orig-exam-series")
+        assertEquals(2000L, duplicateTask.createdAtMillis)
+        assertTrue(repoWithAlarmHook.getAlertLogsForTask(duplicateId).isEmpty())
+
+        repoWithAlarmHook.setTaskCompleted(originalId, true)
+        assertTrue(repoWithAlarmHook.getAlertLogsForTask(originalId).isEmpty())
+        assertEquals(listOf(8888), canceledCodes)
+    }
 }
