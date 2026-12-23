@@ -1,0 +1,90 @@
+package com.habit.app
+
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import com.habit.app.data.prefs.UserPreferences
+import com.habit.app.data.prefs.UserPreferencesRepository
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class UserPreferencesRepositoryTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun defaultsMatchSpecValues() = runTest {
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { tempFolder.newFile("prefs_defaults.preferences_pb") }
+        )
+        val repo = UserPreferencesRepository(dataStore)
+        val prefs = repo.preferencesFlow.first()
+
+        assertFalse(prefs.onboardingCompleted)
+        assertEquals(480, prefs.wakeUpMinuteOfDay)
+        assertEquals(1320, prefs.sleepMinuteOfDay)
+        assertEquals("#F29F97", prefs.accentColorHex)
+        assertEquals(UserPreferences.THEME_MODE_SYSTEM, prefs.themeMode)
+        assertEquals("1,15,30,45,60,90", prefs.durationPresetsCsv)
+        assertEquals(listOf(1, 15, 30, 45, 60, 90), prefs.durationPresets)
+        assertTrue(prefs.defaultAlertsEnabled)
+        assertTrue(prefs.defaultAlertStart)
+        assertFalse(prefs.defaultAlertEnd)
+        assertNull(prefs.defaultAlertBeforeMinutes)
+        assertTrue(prefs.allDayAlertEnabled)
+        assertEquals(540, prefs.allDayAlertMinuteOfDay)
+    }
+
+    @Test
+    fun updatesPersistAndNormalizeValues() = runTest {
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { tempFolder.newFile("prefs_updates.preferences_pb") }
+        )
+        val repo = UserPreferencesRepository(dataStore)
+
+        repo.setOnboardingCompleted(true)
+        repo.setWakeUpMinuteOfDay(420)
+        repo.setSleepMinuteOfDay(1380)
+        repo.setAccentColorHex("#1A8B64")
+        repo.setThemeMode("dark")
+        repo.setDefaultAlertBeforeMinutes(15)
+        repo.setAllDayAlertMinuteOfDay(600)
+
+        var updated = repo.preferencesFlow.first()
+        assertTrue(updated.onboardingCompleted)
+        assertEquals(420, updated.wakeUpMinuteOfDay)
+        assertEquals(1380, updated.sleepMinuteOfDay)
+        assertEquals("#1A8B64", updated.accentColorHex)
+        assertEquals("DARK", updated.themeMode)
+        assertEquals(15, updated.defaultAlertBeforeMinutes)
+        assertEquals(600, updated.allDayAlertMinuteOfDay)
+
+        repo.setDefaultAlertBeforeMinutes(null)
+        updated = repo.preferencesFlow.first()
+        assertNull(updated.defaultAlertBeforeMinutes)
+    }
+
+    @Test
+    fun completeOnboardingAtomicallySavesWakeSleepAndFlag() = runTest {
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { tempFolder.newFile("prefs_onboarding.preferences_pb") }
+        )
+        val repo = UserPreferencesRepository(dataStore)
+
+        repo.completeOnboarding(wakeUpMinuteOfDay = 450, sleepMinuteOfDay = 60)
+
+        val prefs = repo.preferencesFlow.first()
+        assertTrue(prefs.onboardingCompleted)
+        assertEquals(450, prefs.wakeUpMinuteOfDay)
+        assertEquals(60, prefs.sleepMinuteOfDay)
+    }
+}

@@ -1,0 +1,360 @@
+package com.habit.app
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.habit.app.data.db.AppDatabase
+import com.habit.app.data.db.ScheduledAlertLogEntity
+import com.habit.app.data.db.SubtaskEntity
+import com.habit.app.data.db.TaskAlertEntity
+import com.habit.app.data.db.TaskEntity
+import com.habit.app.data.repo.TaskRepository
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class AppDatabaseAndRepoTest {
+
+    private lateinit var database: AppDatabase
+    private lateinit var repository: TaskRepository
+
+    @Before
+    fun setUp() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        repository = TaskRepository(
+            taskDao = database.taskDao(),
+            alertLogDao = database.scheduledAlertLogDao()
+        )
+    }
+
+    @After
+    fun tearDown() {
+        database.close()
+    }
+
+    @Test
+    fun inboxUnreadCountMatchesOnlyUnscheduledUncompletedTasks() = runTest {
+        // 1. Open inbox task (counted)
+        val openInboxId = repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Open inbox task",
+                dateEpochDay = null,
+                isCompleted = false,
+                createdAtMillis = 1000L
+            )
+        )
+        // 2. Completed inbox task (excluded)
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Completed inbox task",
+                dateEpochDay = null,
+                isCompleted = true,
+                createdAtMillis = 2000L
+            )
+        )
+        // 3. Open scheduled task on a date (excluded)
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Scheduled task",
+                dateEpochDay = 20400L,
+                startMinuteOfDay = 540,
+                isCompleted = false,
+                createdAtMillis = 3000L
+            )
+        )
+        // 4. Open all-day task on a date (excluded)
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "All-day task",
+                dateEpochDay = 20400L,
+                startMinuteOfDay = null,
+                isCompleted = false,
+                createdAtMillis = 4000L
+            )
+        )
+
+        assertEquals(1, repository.observeInboxUnreadCount().first())
+
+        repository.setTaskCompleted(openInboxId, true)
+        assertEquals(0, repository.observeInboxUnreadCount().first())
+    }
+
+    @Test
+    fun taskWithDetailsRelationAndCascadeDeleteWork() = runTest {
+        val taskId = repository.saveTaskWithDetails(
+            task = TaskEntity(
+                title = "Morning Deep Work",
+                iconKey = "code",
+                colorHex = "#2E5278",
+                dateEpochDay = 20401L,
+                startMinuteOfDay = 540,
+                durationMinutes = 0, // coerced to >= 1
+                notes = "Focus block",
+                recurrenceRule = "DAILY",
+                recurrenceSeriesId = "series-1",
+                createdAtMillis = 5000L
+            ),
+            subtasks = listOf(
+                SubtaskEntity(taskId = 0L, title = "Step 1", sortOrder = 0),
+                SubtaskEntity(taskId = 0L, title = "Step 2", sortOrder = 1)
+            ),
+            alerts = listOf(
+                TaskAlertEntity(taskId = 0L, triggerType = "AT_START", offsetMinutes = 0),
+                TaskAlertEntity(
+                    taskId = 0L,
+                    triggerType = "BEFORE_START",
+                    offsetMinutes = 15,
+                    useAlarmSound = true
+                )
+            )
+        )
+
+        val loaded = repository.getTaskWithDetails(taskId)
+        assertNotNull(loaded)
+        assertEquals(1, loaded!!.task.durationMinutes)
+        assertEquals(2, loaded.subtasks.size)
+        assertEquals(2, loaded.alerts.size)
+        assertEquals(listOf("Step 1", "Step 2"), loaded.subtasks.sortedBy { it.sortOrder }.map { it.title })
+
+        repository.upsertAlertLogs(
+            listOf(
+                ScheduledAlertLogEntity(
+                    requestCode = 9001,
+                    taskId = taskId,
+                    taskTitle = loaded.task.title,
+                    triggerAtMillis = 99999L,
+                    label = "At start of task"
+                )
+            )
+        )
+        assertEquals(1, repository.getAlertLogsForTask(taskId).size)
+
+        repository.markAlertFired(9001)
+        assertTrue(repository.getAlertLogsForTask(taskId).single().wasFired)
+
+        repository.deleteTask(taskId)
+        assertNull(repository.getTaskWithDetails(taskId))
+        assertTrue(repository.getAlertLogsForTask(taskId).isEmpty())
+    }
+
+    @Test
+    fun seedSystemAnchorsInsertsBothDailyAnchorsIdempotently() = runTest {
+        val epochDay = 20441L
+        val firstInserted = repository.seedSystemAnchorsIfNeeded(
+            wakeUpMinuteOfDay = 480,
+            sleepMinuteOfDay = 1320,
+            todayEpochDay = epochDay,
+            nowMillis = 10_000L
+        )
+        assertTrue(firstInserted)
+
+        val secondInserted = repository.seedSystemAnchorsIfNeeded(
+            wakeUpMinuteOfDay = 420,
+            sleepMinuteOfDay = 1380,
+            todayEpochDay = epochDay,
+            nowMillis = 20_000L
+        )
+        assertEquals(false, secondInserted)
+
+        val dayTasks = repository.observeTasksForDate(epochDay).first()
+        assertEquals(2, dayTasks.size)
+        assertEquals(listOf("Rise and Shine", "Wind Down"), dayTasks.map { it.task.title })
+        assertTrue(dayTasks.all { it.task.isSystemAnchor && it.task.recurrenceRule == "DAILY" })
+        assertTrue(dayTasks.all { it.task.durationMinutes == 15 })
+        // System anchors are scheduled on a date, so Inbox unread count stays 0.
+        assertEquals(0, repository.observeInboxUnreadCount().first())
+    }
+
+    @Test
+    fun observeTaskColorDotsInRangeReturnsColorsOrderedByStartTime() = runTest {
+        val day1 = 20440L
+        val day2 = 20442L
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Later",
+                colorHex = "#2E5278",
+                dateEpochDay = day1,
+                startMinuteOfDay = 720,
+                createdAtMillis = 1L
+            )
+        )
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Earlier",
+                colorHex = "#F29F97",
+                dateEpochDay = day1,
+                startMinuteOfDay = 480,
+                createdAtMillis = 2L
+            )
+        )
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Other Day",
+                colorHex = "#82B965",
+                dateEpochDay = day2,
+                startMinuteOfDay = 540,
+                createdAtMillis = 3L
+            )
+        )
+        // Out of range (excluded)
+        repository.saveTaskWithDetails(
+            TaskEntity(
+                title = "Outside",
+                colorHex = "#1A1A1A",
+                dateEpochDay = day2 + 10L,
+                startMinuteOfDay = 540,
+                createdAtMillis = 4L
+            )
+        )
+
+        val dots = repository.observeTaskColorDotsInRange(day1, day2).first()
+        assertEquals(3, dots.size)
+        assertEquals(listOf("#F29F97", "#2E5278", "#82B965"), dots.map { it.colorHex })
+    }
+
+    @Test
+    fun duplicateTaskClonesSubtasksAndAlertsAsIncompleteNonAnchor() = runTest {
+        val originalId = repository.saveTaskWithDetails(
+            task = TaskEntity(
+                title = "Rise and Shine",
+                iconKey = "alarm",
+                colorHex = "#F29F97",
+                dateEpochDay = 20441L,
+                startMinuteOfDay = 480,
+                durationMinutes = 15,
+                isCompleted = true,
+                notes = "Morning routine",
+                recurrenceRule = "DAILY",
+                recurrenceSeriesId = "orig-series",
+                isSystemAnchor = true,
+                createdAtMillis = 1000L
+            ),
+            subtasks = listOf(
+                SubtaskEntity(taskId = 0L, title = "Hydrate", isCompleted = true, sortOrder = 0),
+                SubtaskEntity(taskId = 0L, title = "Stretch", isCompleted = false, sortOrder = 1)
+            ),
+            alerts = listOf(
+                TaskAlertEntity(taskId = 0L, triggerType = "AT_START", offsetMinutes = 0),
+                TaskAlertEntity(taskId = 0L, triggerType = "BEFORE_START", offsetMinutes = 10, useAlarmSound = true)
+            )
+        )
+
+        val duplicateId = repository.duplicateTask(originalId, nowMillis = 2000L)
+        assertNotNull(duplicateId)
+
+        val original = repository.getTaskWithDetails(originalId)!!
+        val duplicate = repository.getTaskWithDetails(duplicateId!!)!!
+
+        assertEquals(original.task.title, duplicate.task.title)
+        assertEquals(original.task.notes, duplicate.task.notes)
+        assertEquals(original.task.dateEpochDay, duplicate.task.dateEpochDay)
+        assertEquals(false, duplicate.task.isCompleted)
+        assertEquals(false, duplicate.task.isSystemAnchor)
+        assertTrue(duplicate.task.recurrenceSeriesId != original.task.recurrenceSeriesId)
+        assertEquals(2, duplicate.subtasks.size)
+        assertTrue(duplicate.subtasks.all { !it.isCompleted })
+        assertEquals(listOf("Hydrate", "Stretch"), duplicate.subtasks.sortedBy { it.sortOrder }.map { it.title })
+        assertEquals(2, duplicate.alerts.size)
+        assertEquals(true, duplicate.alerts.any { it.triggerType == "BEFORE_START" && it.offsetMinutes == 10 && it.useAlarmSound })
+
+        // Toggle subtask live on duplicate and verify original is unaffected
+        val firstDupSubtask = duplicate.subtasks.first { it.title == "Hydrate" }
+        repository.setSubtaskCompleted(firstDupSubtask.id, true)
+        assertTrue(
+            repository.getTaskWithDetails(duplicateId)!!
+                .subtasks.first { it.title == "Hydrate" }.isCompleted
+        )
+        assertEquals(true, original.subtasks.first { it.title == "Hydrate" }.isCompleted)
+    }
+
+    @Test
+    fun editTaskReplacesSubtasksAndAlertsCleanly() = runTest {
+        val taskId = repository.saveTaskWithDetails(
+            task = TaskEntity(
+                title = "Initial",
+                dateEpochDay = 20441L,
+                startMinuteOfDay = 600,
+                durationMinutes = 30,
+                createdAtMillis = 100L
+            ),
+            subtasks = listOf(SubtaskEntity(taskId = 0L, title = "Old step", sortOrder = 0)),
+            alerts = listOf(TaskAlertEntity(taskId = 0L, triggerType = "AT_START", offsetMinutes = 0))
+        )
+
+        repository.saveTaskWithDetails(
+            task = TaskEntity(
+                id = taskId,
+                title = "Updated",
+                dateEpochDay = 20441L,
+                startMinuteOfDay = 660,
+                durationMinutes = 45,
+                notes = "Updated notes",
+                createdAtMillis = 100L
+            ),
+            subtasks = listOf(
+                SubtaskEntity(taskId = 0L, title = "New A", sortOrder = 0),
+                SubtaskEntity(taskId = 0L, title = "New B", sortOrder = 1)
+            ),
+            alerts = listOf(
+                TaskAlertEntity(taskId = 0L, triggerType = "AT_END", offsetMinutes = 0, useAlarmSound = false)
+            )
+        )
+
+        val loaded = repository.getTaskWithDetails(taskId)!!
+        assertEquals("Updated", loaded.task.title)
+        assertEquals(660, loaded.task.startMinuteOfDay)
+        assertEquals(45, loaded.task.durationMinutes)
+        assertEquals("Updated notes", loaded.task.notes)
+        assertEquals(listOf("New A", "New B"), loaded.subtasks.sortedBy { it.sortOrder }.map { it.title })
+        assertEquals(1, loaded.alerts.size)
+        assertEquals("AT_END", loaded.alerts.single().triggerType)
+    }
+
+    @Test
+    fun schedulingInboxTaskAndMutationsUpdateUnreadCountAndSplitLists() = runTest {
+        val targetDay = 20445L
+
+        val idA = repository.saveTaskWithDetails(
+            TaskEntity(title = "Buy groceries", dateEpochDay = null, durationMinutes = 90, createdAtMillis = 1L)
+        )
+        val idB = repository.saveTaskWithDetails(
+            TaskEntity(title = "Read chapter 3", dateEpochDay = null, durationMinutes = 45, createdAtMillis = 2L)
+        )
+        val idC = repository.saveTaskWithDetails(
+            TaskEntity(title = "Call dentist", dateEpochDay = null, durationMinutes = 15, createdAtMillis = 3L)
+        )
+
+        assertEquals(3, repository.observeInboxUnreadCount().first())
+
+        // Complete one -> unread drops to 2, completed stays in Inbox
+        repository.setTaskCompleted(idA, true)
+        assertEquals(2, repository.observeInboxUnreadCount().first())
+        assertEquals(3, repository.observeInboxTasks().first().size)
+
+        // Schedule one to Timeline -> unread drops to 1, leaves Inbox, appears on targetDay
+        assertTrue(repository.scheduleTask(idB, dateEpochDay = targetDay, startMinuteOfDay = 600))
+        assertEquals(1, repository.observeInboxUnreadCount().first())
+        assertEquals(2, repository.observeInboxTasks().first().size)
+        val dayTasks = repository.observeTasksForDate(targetDay).first()
+        assertEquals(1, dayTasks.size)
+        assertEquals(600, dayTasks.single().task.startMinuteOfDay)
+
+        // Delete remaining open inbox task -> unread drops to 0
+        repository.deleteTask(idC)
+        assertEquals(0, repository.observeInboxUnreadCount().first())
+    }
+}
