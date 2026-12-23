@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.Update
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FloatingActionButton
@@ -77,6 +78,7 @@ import com.habit.app.domain.OvernightBadge
 import com.habit.app.domain.TimeFormatting
 import com.habit.app.domain.TimelineItem
 import com.habit.app.ui.components.MonthCalendarSheet
+import com.habit.app.ui.components.ShiftRemainingSheet
 import com.habit.app.ui.components.TaskIcons
 import com.habit.app.ui.theme.HabitTheme
 import com.habit.app.ui.theme.contrastingForeground
@@ -124,9 +126,11 @@ fun TimelineScreen(
     viewModel: TimelineViewModel,
     onAddTask: (date: LocalDate, startMinute: Int?, durationMinutes: Int?) -> Unit,
     onTaskClick: (TaskWithDetails) -> Unit = {},
+    defaultWindDownMinute: Int = 1320,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val shiftSheetState by viewModel.shiftSheetState.collectAsStateWithLifecycle()
     val colors = HabitTheme.colors
     var showMonthSheet by remember { mutableStateOf(false) }
 
@@ -215,6 +219,34 @@ fun TimelineScreen(
                             color = colors.accent,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                         )
+                    }
+                } else if (uiState.canShiftRemainingTasks) {
+                    Surface(
+                        color = colors.subtlePill,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { viewModel.openShiftSheet(defaultWindDownMinute) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Update,
+                                contentDescription = "Shift remaining tasks",
+                                tint = colors.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Running late?",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = colors.textPrimary
+                            )
+                        }
                     }
                 }
             }
@@ -397,6 +429,20 @@ fun TimelineScreen(
             today = uiState.today,
             onDateSelected = viewModel::selectDate,
             onDismiss = { showMonthSheet = false }
+        )
+    }
+
+    val activeShiftSheet = shiftSheetState
+    if (activeShiftSheet != null) {
+        ShiftRemainingSheet(
+            plan = activeShiftSheet.plan,
+            selectedTaskIds = activeShiftSheet.selectedTaskIds,
+            moveOverflowingToTomorrow = activeShiftSheet.moveOverflowingToTomorrow,
+            onSelectOffset = viewModel::selectShiftOffset,
+            onToggleTask = viewModel::toggleShiftTask,
+            onToggleMoveOverflowingToTomorrow = viewModel::toggleMoveOverflowingToTomorrow,
+            onConfirm = viewModel::confirmShift,
+            onDismiss = viewModel::dismissShiftSheet
         )
     }
 }

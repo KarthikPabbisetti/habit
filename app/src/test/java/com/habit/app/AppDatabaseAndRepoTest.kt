@@ -10,6 +10,7 @@ import com.habit.app.data.db.TaskAlertEntity
 import com.habit.app.data.db.TaskEntity
 import com.habit.app.data.repo.TaskRepository
 import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.domain.ShiftTaskUpdate
 import com.habit.app.domain.TaskScheduleMode
 import com.habit.app.domain.TaskValidator
 import kotlinx.coroutines.flow.first
@@ -554,5 +555,75 @@ class AppDatabaseAndRepoTest {
         repoWithAlarmHook.setTaskCompleted(originalId, true)
         assertTrue(repoWithAlarmHook.getAlertLogsForTask(originalId).isEmpty())
         assertEquals(listOf(8888), canceledCodes)
+    }
+
+    @Test
+    fun applyAndUndoTaskShiftsAreTransactionalAndRestoreExactSnapshot() = runTest {
+        var syncCalls = 0
+        val txRepo = TaskRepository(
+            taskDao = database.taskDao(),
+            alertLogDao = database.scheduledAlertLogDao(),
+            onScheduleChanged = { syncCalls++ },
+            database = database
+        )
+        val day = 20460L
+        val idA = txRepo.saveTaskWithDetails(
+            TaskEntity(title = "Task A", dateEpochDay = day, startMinuteOfDay = 600, durationMinutes = 30, createdAtMillis = 1L)
+        )
+        val idB = txRepo.saveTaskWithDetails(
+            TaskEntity(title = "Task B", dateEpochDay = day, startMinuteOfDay = 720, durationMinutes = 45, createdAtMillis = 2L)
+        )
+        syncCalls = 0
+
+        val snapshot = txRepo.applyTaskShifts(
+            listOf(
+                ShiftTaskUpdate(idA, day, 630),
+                ShiftTaskUpdate(idB, day + 1L, 750)
+            )
+        )
+        assertEquals(2, snapshot.size)
+        assertEquals(1, syncCalls)
+        assertEquals(630, txRepo.getTaskWithDetails(idA)!!.task.startMinuteOfDay)
+        assertEquals(day + 1L, txRepo.getTaskWithDetails(idB)!!.task.dateEpochDay)
+        assertEquals(750, txRepo.getTaskWithDetails(idB)!!.task.startMinuteOfDay)
+
+        txRepo.restoreTaskShifts(snapshot)
+        assertEquals(2, syncCalls)
+        assertEquals(day, txRepo.getTaskWithDetails(idA)!!.task.dateEpochDay)
+        assertEquals(600, txRepo.getTaskWithDetails(idA)!!.task.startMinuteOfDay)
+        assertEquals(day, txRepo.getTaskWithDetails(idB)!!.task.dateEpochDay)
+        assertEquals(720, txRepo.getTaskWithDetails(idB)!!.task.startMinuteOfDay)
+    }
+
+    @Test
+    fun restoreDeletedTaskRecoversTaskSubtasksAndAlerts() = runTest {
+        val txRepo = TaskRepository(
+            taskDao = database.taskDao(),
+            alertLogDao = database.scheduledAlertLogDao(),
+            database = database
+        )
+        val id = txRepo.saveTaskWithDetails(
+            task = TaskEntity(
+                title = "Undo Me",
+                dateEpochDay = 20461L,
+                startMinuteOfDay = 540,
+                durationMinutes = 30,
+                createdAtMillis = 55L
+            ),
+            subtasks = listOf(SubtaskEntity(taskId = 0L, title = "Sub 1", isCompleted = true, sortOrder = 0)),
+            alerts = listOf(TaskAlertEntity(taskId = 0L, triggerType = "AT_START", offsetMinutes = 0))
+        )
+        val snapshot = txRepo.getTaskWithDetails(id)!!
+
+        txRepo.deleteTask(id)
+        assertNull(txRepo.getTaskWithDetails(id))
+
+        val restoredId = txRepo.restoreDeletedTask(snapshot)
+        assertEquals(id, restoredId)
+        val restored = txRepo.getTaskWithDetails(restoredId)!!
+        assertEquals("Undo Me", restored.task.title)
+        assertEquals(listOf("Sub 1"), restored.subtasks.map { it.title })
+        assertEquals(true, restored.subtasks.single().isCompleted)
+        assertEquals(1, restored.alerts.size)
     }
 }

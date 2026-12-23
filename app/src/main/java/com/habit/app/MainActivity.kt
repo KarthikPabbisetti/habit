@@ -26,10 +26,15 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,6 +73,7 @@ import com.habit.app.ui.screens.onboarding.OnboardingScreen
 import com.habit.app.ui.screens.onboarding.OnboardingViewModel
 import com.habit.app.ui.screens.settings.SettingsScreen
 import com.habit.app.ui.screens.timeline.TimelineScreen
+import com.habit.app.ui.screens.timeline.TimelineSnackbarEvent
 import com.habit.app.ui.screens.timeline.TimelineViewModel
 import com.habit.app.ui.theme.HabitPalette
 import com.habit.app.ui.theme.HabitTheme
@@ -194,6 +200,41 @@ fun HabitMainShell(
     var actionTaskId by remember { mutableStateOf<Long?>(null) }
     var pendingRecurringDeleteTaskId by remember { mutableStateOf<Long?>(null) }
     val coroutineScope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(timelineViewModel) {
+        timelineViewModel.snackbarEvents.collect { event ->
+            snackbarHostState.currentSnackbarData?.dismiss()
+            when (event) {
+                is TimelineSnackbarEvent.ShiftApplied -> {
+                    val label = if (event.shiftedCount == 1) {
+                        "Shifted 1 task by ${event.deltaLabel}"
+                    } else {
+                        "Shifted ${event.shiftedCount} tasks by ${event.deltaLabel}"
+                    }
+                    val result = snackbarHostState.showSnackbar(
+                        message = label,
+                        actionLabel = "Undo",
+                        duration = SnackbarDuration.Long
+                    )
+                    if (result == SnackbarResult.ActionPerformed) {
+                        timelineViewModel.undoShift(event.snapshot)
+                    }
+                }
+
+                is TimelineSnackbarEvent.TaskDeleted -> {
+                    val result = snackbarHostState.showSnackbar(
+                        message = "Deleted \"${event.deletedDetails.task.title}\"",
+                        actionLabel = "Undo",
+                        duration = SnackbarDuration.Long
+                    )
+                    if (result == SnackbarResult.ActionPerformed) {
+                        timelineViewModel.undoDelete(event.deletedDetails)
+                    }
+                }
+            }
+        }
+    }
 
     val observedActionTask by remember(actionTaskId) {
         val id = actionTaskId
@@ -221,6 +262,7 @@ fun HabitMainShell(
             modifier = Modifier.fillMaxSize(),
             containerColor = colors.canvas,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         bottomBar = {
             Surface(
                 color = colors.surfaceCard,
@@ -322,7 +364,8 @@ fun HabitMainShell(
                     },
                     onTaskClick = { details ->
                         actionTaskId = details.task.id
-                    }
+                    },
+                    defaultWindDownMinute = preferences.sleepMinuteOfDay
                 )
             }
             composable(HabitTab.SETTINGS.route) {
@@ -444,7 +487,7 @@ fun HabitMainShell(
                 if (isRecurringSeries) {
                     pendingRecurringDeleteTaskId = activeTaskDetails.task.id
                 } else {
-                    timelineViewModel.deleteTask(activeTaskDetails.task.id)
+                    timelineViewModel.deleteTaskWithUndo(activeTaskDetails.task.id)
                 }
             },
             onDismiss = { actionTaskId = null }

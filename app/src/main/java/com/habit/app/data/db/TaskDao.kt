@@ -125,6 +125,20 @@ interface TaskDao {
 
     @Query(
         """
+        UPDATE tasks
+        SET dateEpochDay = :dateEpochDay,
+            startMinuteOfDay = :startMinuteOfDay
+        WHERE id = :taskId
+        """
+    )
+    suspend fun updateTaskSchedule(
+        taskId: Long,
+        dateEpochDay: Long,
+        startMinuteOfDay: Int
+    )
+
+    @Query(
+        """
         SELECT * FROM tasks
         WHERE recurrenceSeriesId IS NOT NULL
           AND dateEpochDay IS NOT NULL

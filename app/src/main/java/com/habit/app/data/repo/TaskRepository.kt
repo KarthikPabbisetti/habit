@@ -1,5 +1,7 @@
 package com.habit.app.data.repo
 
+import androidx.room.withTransaction
+import com.habit.app.data.db.AppDatabase
 import com.habit.app.data.db.ScheduledAlertLogDao
 import com.habit.app.data.db.ScheduledAlertLogEntity
 import com.habit.app.data.db.SubtaskEntity
@@ -10,6 +12,8 @@ import com.habit.app.data.db.TaskEntity
 import com.habit.app.data.db.TaskWithDetails
 import com.habit.app.domain.RecurrenceEditScope
 import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.domain.ShiftSnapshotEntry
+import com.habit.app.domain.ShiftTaskUpdate
 import com.habit.app.domain.SystemAnchorFactory
 import com.habit.app.domain.TaskScheduleMode
 import com.habit.app.domain.TaskValidator
@@ -23,9 +27,15 @@ class TaskRepository(
     private val taskDao: TaskDao,
     private val alertLogDao: ScheduledAlertLogDao,
     private val onScheduleChanged: (() -> Unit)? = null,
-    private val onCancelAlarmRequestCodes: ((List<Int>) -> Unit)? = null
+    private val onCancelAlarmRequestCodes: ((List<Int>) -> Unit)? = null,
+    private val database: AppDatabase? = null
 ) {
     private val materializeMutex = Mutex()
+
+    private suspend fun <T> runInTransaction(block: suspend () -> T): T {
+        val db = database
+        return if (db != null) db.withTransaction(block) else block()
+    }
 
     private fun notifyScheduleChanged() {
         onScheduleChanged?.invoke()
@@ -198,6 +208,93 @@ class TaskRepository(
         cancelAndDeleteAlertLogsForTask(taskId)
         taskDao.deleteTaskById(taskId)
         notifyScheduleChanged()
+    }
+
+    /**
+     * Atomically captures the previous `(taskId, dateEpochDay, startMinuteOfDay)` snapshot
+     * and applies all [updates] inside a single Room transaction, then reconciles alarms.
+     */
+    suspend fun applyTaskShifts(updates: List<ShiftTaskUpdate>): List<ShiftSnapshotEntry> {
+        if (updates.isEmpty()) return emptyList()
+        updates.forEach { update ->
+            require(update.newStartMinuteOfDay in TaskValidator.MIN_START_MINUTE..TaskValidator.MAX_START_MINUTE) {
+                "newStartMinuteOfDay must be in ${TaskValidator.MIN_START_MINUTE}..${TaskValidator.MAX_START_MINUTE}, got ${update.newStartMinuteOfDay}."
+            }
+        }
+        val snapshot = mutableListOf<ShiftSnapshotEntry>()
+        runInTransaction {
+            updates.forEach { update ->
+                val existing = taskDao.getTaskWithDetails(update.taskId)?.task ?: return@forEach
+                val oldDate = existing.dateEpochDay ?: return@forEach
+                val oldStart = existing.startMinuteOfDay ?: return@forEach
+                snapshot.add(
+                    ShiftSnapshotEntry(
+                        taskId = existing.id,
+                        dateEpochDay = oldDate,
+                        startMinuteOfDay = oldStart
+                    )
+                )
+                taskDao.updateTaskSchedule(
+                    taskId = existing.id,
+                    dateEpochDay = update.newDateEpochDay,
+                    startMinuteOfDay = update.newStartMinuteOfDay
+                )
+            }
+        }
+        notifyScheduleChanged()
+        return snapshot
+    }
+
+    /**
+     * Restores exact previous `(dateEpochDay, startMinuteOfDay)` values from [snapshot]
+     * inside a single Room transaction and re-reconciles alarms.
+     */
+    suspend fun restoreTaskShifts(snapshot: List<ShiftSnapshotEntry>) {
+        if (snapshot.isEmpty()) return
+        snapshot.forEach { entry ->
+            require(entry.startMinuteOfDay in TaskValidator.MIN_START_MINUTE..TaskValidator.MAX_START_MINUTE) {
+                "startMinuteOfDay must be in ${TaskValidator.MIN_START_MINUTE}..${TaskValidator.MAX_START_MINUTE}, got ${entry.startMinuteOfDay}."
+            }
+        }
+        runInTransaction {
+            snapshot.forEach { entry ->
+                taskDao.updateTaskSchedule(
+                    taskId = entry.taskId,
+                    dateEpochDay = entry.dateEpochDay,
+                    startMinuteOfDay = entry.startMinuteOfDay
+                )
+            }
+        }
+        notifyScheduleChanged()
+    }
+
+    /**
+     * Restores a previously deleted single task along with its subtasks and alerts inside
+     * a single Room transaction, preserving the original task ID when available.
+     */
+    suspend fun restoreDeletedTask(details: TaskWithDetails): Long {
+        val validatedTask = TaskValidator.validateAndNormalize(details.task)
+        ensureNoDuplicateSeriesOccurrence(validatedTask)
+        val restoredId = runInTransaction {
+            val insertedId = taskDao.insertTask(validatedTask)
+            if (details.subtasks.isNotEmpty()) {
+                taskDao.insertSubtasks(
+                    details.subtasks.sortedBy { it.sortOrder }.mapIndexed { index, sub ->
+                        sub.copy(id = 0L, taskId = insertedId, sortOrder = index)
+                    }
+                )
+            }
+            if (details.alerts.isNotEmpty()) {
+                taskDao.insertAlerts(
+                    details.alerts.map { alert ->
+                        alert.copy(id = 0L, taskId = insertedId)
+                    }
+                )
+            }
+            insertedId
+        }
+        notifyScheduleChanged()
+        return restoredId
     }
 
     /**

@@ -41,7 +41,8 @@ class AppContainer(context: Context) {
             onScheduleChanged = { requestAlarmSync() },
             onCancelAlarmRequestCodes = { requestCodes ->
                 alarmScheduler.cancelAlarms(requestCodes)
-            }
+            },
+            database = database
         )
     }
 
