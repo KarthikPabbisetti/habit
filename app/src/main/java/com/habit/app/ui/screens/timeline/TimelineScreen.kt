@@ -126,6 +126,7 @@ fun TimelineScreen(
     onAddTask: (date: LocalDate, startMinute: Int?, durationMinutes: Int?) -> Unit,
     onTaskClick: (TaskWithDetails) -> Unit = {},
     defaultWindDownMinute: Int = 1320,
+    defaultWakeUpMinute: Int = 480,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -225,7 +226,12 @@ fun TimelineScreen(
                         shape = RoundedCornerShape(999.dp),
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .clickable { viewModel.openShiftSheet(defaultWindDownMinute) }
+                            .clickable {
+                                viewModel.openShiftSheet(
+                                    fallbackWindDownMinute = defaultWindDownMinute,
+                                    wakeUpMinuteOfDay = defaultWakeUpMinute
+                                )
+                            }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),

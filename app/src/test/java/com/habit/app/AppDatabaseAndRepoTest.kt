@@ -268,7 +268,8 @@ class AppDatabaseAndRepoTest {
         assertEquals(original.task.dateEpochDay, duplicate.task.dateEpochDay)
         assertEquals(false, duplicate.task.isCompleted)
         assertEquals(false, duplicate.task.isSystemAnchor)
-        assertTrue(duplicate.task.recurrenceSeriesId != original.task.recurrenceSeriesId)
+        assertEquals(RecurrenceEngine.RULE_ONCE, duplicate.task.recurrenceRule)
+        assertNull(duplicate.task.recurrenceSeriesId)
         assertEquals(2, duplicate.subtasks.size)
         assertTrue(duplicate.subtasks.all { !it.isCompleted })
         assertEquals(listOf("Hydrate", "Stretch"), duplicate.subtasks.sortedBy { it.sortOrder }.map { it.title })
@@ -548,9 +549,14 @@ class AppDatabaseAndRepoTest {
         val duplicateId = repoWithAlarmHook.duplicateTask(originalId, nowMillis = 2000L)!!
         val duplicateTask = repoWithAlarmHook.getTaskWithDetails(duplicateId)!!.task
         assertTrue(duplicateId != originalId)
-        assertTrue(duplicateTask.recurrenceSeriesId != "orig-exam-series")
+        assertEquals(RecurrenceEngine.RULE_ONCE, duplicateTask.recurrenceRule)
+        assertNull(duplicateTask.recurrenceSeriesId)
         assertEquals(2000L, duplicateTask.createdAtMillis)
         assertTrue(repoWithAlarmHook.getAlertLogsForTask(duplicateId).isEmpty())
+
+        // Materializing forward must NOT clone 60 future copies from the duplicated task
+        repoWithAlarmHook.materializeRecurringThrough(java.time.LocalDate.ofEpochDay(20455L).plusDays(10), java.time.LocalDate.ofEpochDay(20455L))
+        assertEquals(1, database.taskDao().getAllTasksWithDetails().count { it.task.recurrenceRule == RecurrenceEngine.RULE_ONCE })
 
         repoWithAlarmHook.setTaskCompleted(originalId, true)
         assertTrue(repoWithAlarmHook.getAlertLogsForTask(originalId).isEmpty())
@@ -625,5 +631,61 @@ class AppDatabaseAndRepoTest {
         assertEquals(listOf("Sub 1"), restored.subtasks.map { it.title })
         assertEquals(true, restored.subtasks.single().isCompleted)
         assertEquals(1, restored.alerts.size)
+    }
+
+    @Test
+    fun applyTaskShiftsRejectsDuplicateSeriesOccurrenceAndRollsBack() = runTest {
+        val txRepo = TaskRepository(
+            taskDao = database.taskDao(),
+            alertLogDao = database.scheduledAlertLogDao(),
+            database = database
+        )
+        val day1 = 20470L
+        val day2 = 20471L
+        val otherTaskId = txRepo.saveTaskWithDetails(
+            TaskEntity(
+                title = "Unrelated Task",
+                dateEpochDay = day1,
+                startMinuteOfDay = 500,
+                durationMinutes = 30,
+                createdAtMillis = 1L
+            )
+        )
+        val seriesDay1Id = txRepo.saveTaskWithDetails(
+            TaskEntity(
+                title = "Daily Task",
+                dateEpochDay = day1,
+                startMinuteOfDay = 1350,
+                durationMinutes = 30,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "shift-dup-series",
+                createdAtMillis = 2L
+            )
+        )
+        txRepo.saveTaskWithDetails(
+            TaskEntity(
+                title = "Daily Task",
+                dateEpochDay = day2,
+                startMinuteOfDay = 1350,
+                durationMinutes = 30,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "shift-dup-series",
+                createdAtMillis = 3L
+            )
+        )
+
+        val failed = runCatching {
+            txRepo.applyTaskShifts(
+                listOf(
+                    ShiftTaskUpdate(otherTaskId, day1, 560),
+                    ShiftTaskUpdate(seriesDay1Id, day2, 480)
+                )
+            )
+        }.exceptionOrNull()
+
+        assertTrue(failed is IllegalArgumentException)
+        // Transactional rollback kept the earlier shift untouched
+        assertEquals(500, txRepo.getTaskWithDetails(otherTaskId)!!.task.startMinuteOfDay)
+        assertEquals(day1, txRepo.getTaskWithDetails(seriesDay1Id)!!.task.dateEpochDay)
     }
 }

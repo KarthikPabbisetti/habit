@@ -1,22 +1,31 @@
 package com.habit.app
 
 import android.content.Context
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.habit.app.data.db.AppDatabase
 import com.habit.app.data.db.SubtaskEntity
 import com.habit.app.data.db.TaskAlertEntity
 import com.habit.app.data.db.TaskEntity
+import com.habit.app.data.prefs.UserPreferencesRepository
 import com.habit.app.data.repo.TaskRepository
 import com.habit.app.domain.RecurrenceEditScope
 import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.domain.SystemAnchorFactory
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -26,18 +35,31 @@ import java.time.LocalDate
 @Config(sdk = [34])
 class RecurrenceEngineTest {
 
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
     private lateinit var database: AppDatabase
+    private lateinit var prefsScope: TestScope
+    private lateinit var userPreferencesRepository: UserPreferencesRepository
     private lateinit var repository: TaskRepository
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Before
     fun setUp() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
+        prefsScope = TestScope(UnconfinedTestDispatcher())
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = prefsScope.backgroundScope,
+            produceFile = { tempFolder.newFile("recurrence_prefs.preferences_pb") }
+        )
+        userPreferencesRepository = UserPreferencesRepository(dataStore)
         repository = TaskRepository(
             taskDao = database.taskDao(),
-            alertLogDao = database.scheduledAlertLogDao()
+            alertLogDao = database.scheduledAlertLogDao(),
+            userPreferencesRepository = userPreferencesRepository
         )
     }
 
@@ -302,5 +324,219 @@ class RecurrenceEngineTest {
         val futureTasks = repository.observeTasksForDate(today.plusDays(3).toEpochDay()).first()
         assertEquals(420, futureTasks.first { it.task.title == "Rise and Shine" }.task.startMinuteOfDay)
         assertEquals(1380, futureTasks.first { it.task.title == "Wind Down" }.task.startMinuteOfDay)
+    }
+
+    @Test
+    fun thisOnlyEditMovingDay1OntoDay2DetachesWithoutDuplicateCollision() = runTest {
+        val today = LocalDate.of(2026, 12, 19)
+        val seedId = repository.saveTaskWithRecurrence(
+            task = TaskEntity(
+                title = "Standup",
+                dateEpochDay = today.toEpochDay(),
+                startMinuteOfDay = 540,
+                durationMinutes = 15,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                createdAtMillis = 100L
+            ),
+            horizonDays = 5L,
+            today = today
+        )
+        val seriesId = repository.getTaskWithDetails(seedId)!!.task.recurrenceSeriesId!!
+
+        val day1Task = repository.observeTasksForDate(today.plusDays(1).toEpochDay()).first().single().task
+        val day2EpochDay = today.plusDays(2).toEpochDay()
+
+        // Move Day 1 onto Day 2 with THIS_ONLY — must succeed and detach into ONCE / null seriesId
+        repository.saveTaskWithRecurrence(
+            task = day1Task.copy(title = "Rescheduled Standup", dateEpochDay = day2EpochDay, startMinuteOfDay = 660),
+            scope = RecurrenceEditScope.THIS_ONLY,
+            today = today
+        )
+
+        val detached = repository.getTaskWithDetails(day1Task.id)!!.task
+        assertEquals(day2EpochDay, detached.dateEpochDay)
+        assertEquals(RecurrenceEngine.RULE_ONCE, detached.recurrenceRule)
+        assertNull(detached.recurrenceSeriesId)
+
+        // Day 2 now has both the untouched recurring occurrence and the detached copy
+        val day2Tasks = repository.observeTasksForDate(day2EpochDay).first()
+        assertEquals(2, day2Tasks.size)
+        assertTrue(day2Tasks.any { it.task.recurrenceSeriesId == seriesId && it.task.title == "Standup" })
+        assertTrue(day2Tasks.any { it.task.id == day1Task.id && it.task.recurrenceRule == RecurrenceEngine.RULE_ONCE })
+    }
+
+    @Test
+    fun thisOnlyDeleteOfTailOccurrenceDoesNotResurrectAndFullDeleteClearsHighWater() = runTest {
+        val today = LocalDate.of(2026, 12, 19)
+        val seedId = repository.saveTaskWithRecurrence(
+            task = TaskEntity(
+                title = "Journal",
+                dateEpochDay = today.toEpochDay(),
+                startMinuteOfDay = 1200,
+                durationMinutes = 20,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                createdAtMillis = 100L
+            ),
+            horizonDays = 5L,
+            today = today
+        )
+        val seriesId = repository.getTaskWithDetails(seedId)!!.task.recurrenceSeriesId!!
+        val tailDate = today.plusDays(5)
+        assertEquals(tailDate.toEpochDay(), userPreferencesRepository.getSeriesHighWaterEpochDay(seriesId))
+
+        // Delete tail occurrence (Day 5) with THIS_ONLY
+        val tailTask = repository.observeTasksForDate(tailDate.toEpochDay()).first().single()
+        repository.deleteTaskWithScope(tailTask.task.id, RecurrenceEditScope.THIS_ONLY)
+        assertTrue(repository.observeTasksForDate(tailDate.toEpochDay()).first().isEmpty())
+
+        // Re-materializing through Day 8 must NOT resurrect Day 5; only Days 6..8 are created
+        val created = repository.materializeRecurringThrough(today.plusDays(8), today = today)
+        assertEquals(3, created)
+        assertTrue(repository.observeTasksForDate(tailDate.toEpochDay()).first().isEmpty())
+        assertEquals(1, repository.observeTasksForDate(today.plusDays(6).toEpochDay()).first().size)
+        assertEquals(today.plusDays(8).toEpochDay(), userPreferencesRepository.getSeriesHighWaterEpochDay(seriesId))
+
+        // Deleting the entire series cleans up the DataStore high-water entry
+        val day0Task = repository.observeTasksForDate(today.toEpochDay()).first().single()
+        repository.deleteTaskWithScope(day0Task.task.id, RecurrenceEditScope.THIS_AND_FUTURE)
+        assertNull(userPreferencesRepository.getSeriesHighWaterEpochDay(seriesId))
+    }
+
+    @Test
+    fun thisOnlyEditOfFirstOrLastOccurrenceDoesNotMutateAnchorOrFutureTemplate() = runTest {
+        val today = LocalDate.of(2026, 12, 19)
+        val seedId = repository.saveTaskWithRecurrence(
+            task = TaskEntity(
+                title = "Focus Block",
+                dateEpochDay = today.toEpochDay(),
+                startMinuteOfDay = 540,
+                durationMinutes = 30,
+                recurrenceRule = RecurrenceEngine.RULE_WEEKLY,
+                createdAtMillis = 100L
+            ),
+            horizonDays = 21L, // Days 0, 7, 14, 21 (all Saturdays)
+            today = today
+        )
+        val seriesId = repository.getTaskWithDetails(seedId)!!.task.recurrenceSeriesId!!
+
+        // Edit first occurrence (Day 0, Saturday) and move it to Sunday with THIS_ONLY
+        val firstTask = repository.getTaskWithDetails(seedId)!!.task
+        repository.saveTaskWithRecurrence(
+            task = firstTask.copy(title = "One-off Sunday Focus", dateEpochDay = today.plusDays(1).toEpochDay()),
+            scope = RecurrenceEditScope.THIS_ONLY,
+            today = today
+        )
+        val updatedFirst = repository.getTaskWithDetails(seedId)!!.task
+        assertEquals(RecurrenceEngine.RULE_ONCE, updatedFirst.recurrenceRule)
+        assertNull(updatedFirst.recurrenceSeriesId)
+
+        // Edit last occurrence (Day 21) with THIS_ONLY to rename & change time
+        val day21 = today.plusDays(21)
+        val lastTask = repository.observeTasksForDate(day21.toEpochDay()).first().single().task
+        repository.saveTaskWithRecurrence(
+            task = lastTask.copy(title = "Special Last Focus", startMinuteOfDay = 900),
+            scope = RecurrenceEditScope.THIS_ONLY,
+            today = today
+        )
+        val updatedLast = repository.getTaskWithDetails(lastTask.id)!!.task
+        assertEquals(RecurrenceEngine.RULE_ONCE, updatedLast.recurrenceRule)
+        assertNull(updatedLast.recurrenceSeriesId)
+
+        // Extending to Day 28 (next Saturday) projects from the untouched template ("Focus Block" at 540),
+        // stays on Saturday (not Sunday), and does NOT resurrect a duplicate on Day 21.
+        val created = repository.materializeRecurringThrough(today.plusDays(28), today = today)
+        assertEquals(1, created)
+
+        val day21Tasks = repository.observeTasksForDate(day21.toEpochDay()).first()
+        assertEquals(1, day21Tasks.size)
+        assertEquals("Special Last Focus", day21Tasks.single().task.title)
+
+        val day28Task = repository.observeTasksForDate(today.plusDays(28).toEpochDay()).first().single().task
+        assertEquals(seriesId, day28Task.recurrenceSeriesId)
+        assertEquals("Focus Block", day28Task.title)
+        assertEquals(540, day28Task.startMinuteOfDay)
+    }
+
+    @Test
+    fun renamedWakeAndSleepAnchorsStillSyncWithSettingsForNewAndLegacyRows() = runTest {
+        val today = LocalDate.of(2026, 12, 19)
+
+        // 1. Seed new anchors (stable recurrenceSeriesId values) and rename them + change icons
+        repository.seedSystemAnchorsIfNeeded(
+            wakeUpMinuteOfDay = 480,
+            sleepMinuteOfDay = 1320,
+            todayEpochDay = today.toEpochDay(),
+            nowMillis = 100L,
+            horizonDays = 2L
+        )
+        val seededToday = repository.observeTasksForDate(today.toEpochDay()).first()
+        val wakeRow = seededToday.first { it.task.recurrenceSeriesId == SystemAnchorFactory.WAKE_ANCHOR_SERIES_ID }.task
+        val sleepRow = seededToday.first { it.task.recurrenceSeriesId == SystemAnchorFactory.SLEEP_ANCHOR_SERIES_ID }.task
+        assertEquals(SystemAnchorFactory.WAKE_ANCHOR_SERIES_ID, wakeRow.recurrenceSeriesId)
+        assertEquals(SystemAnchorFactory.SLEEP_ANCHOR_SERIES_ID, sleepRow.recurrenceSeriesId)
+
+        // Rename Wake to "Wind Down" with sleep icon to verify seriesId takes strict priority over title/icon
+        repository.saveTaskWithRecurrence(
+            task = wakeRow.copy(title = "Wind Down", iconKey = SystemAnchorFactory.SLEEP_ANCHOR_ICON_KEY),
+            scope = RecurrenceEditScope.THIS_AND_FUTURE,
+            today = today
+        )
+        repository.saveTaskWithRecurrence(
+            task = sleepRow.copy(title = "Lights Out", iconKey = "moon"),
+            scope = RecurrenceEditScope.THIS_AND_FUTURE,
+            today = today
+        )
+
+        repository.updateFutureSystemAnchorTimes(
+            wakeUpMinuteOfDay = 435,
+            sleepMinuteOfDay = 1395,
+            fromEpochDay = today.toEpochDay()
+        )
+        val afterUpdate = repository.observeTasksForDate(today.plusDays(1).toEpochDay()).first()
+        assertEquals(
+            435,
+            afterUpdate.first { it.task.recurrenceSeriesId == SystemAnchorFactory.WAKE_ANCHOR_SERIES_ID }.task.startMinuteOfDay
+        )
+        assertEquals(
+            1395,
+            afterUpdate.first { it.task.recurrenceSeriesId == SystemAnchorFactory.SLEEP_ANCHOR_SERIES_ID }.task.startMinuteOfDay
+        )
+
+        // 2. Legacy UUID anchor rows renamed while keeping original iconKey
+        val legacyDay = today.plusDays(10)
+        database.taskDao().insertTask(
+            TaskEntity(
+                title = "Morning Bell",
+                iconKey = SystemAnchorFactory.WAKE_ANCHOR_ICON_KEY,
+                dateEpochDay = legacyDay.toEpochDay(),
+                startMinuteOfDay = 480,
+                durationMinutes = 15,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "legacy-wake-uuid",
+                isSystemAnchor = true,
+                createdAtMillis = 500L
+            )
+        )
+        database.taskDao().insertTask(
+            TaskEntity(
+                title = "Rest Time",
+                iconKey = SystemAnchorFactory.SLEEP_ANCHOR_ICON_KEY,
+                dateEpochDay = legacyDay.toEpochDay(),
+                startMinuteOfDay = 1320,
+                durationMinutes = 15,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "legacy-sleep-uuid",
+                isSystemAnchor = true,
+                createdAtMillis = 501L
+            )
+        )
+        repository.updateFutureSystemAnchorTimes(
+            wakeUpMinuteOfDay = 400,
+            sleepMinuteOfDay = 1400,
+            fromEpochDay = legacyDay.toEpochDay()
+        )
+        val legacyAfter = repository.observeTasksForDate(legacyDay.toEpochDay()).first()
+        assertEquals(400, legacyAfter.first { it.task.title == "Morning Bell" }.task.startMinuteOfDay)
+        assertEquals(1400, legacyAfter.first { it.task.title == "Rest Time" }.task.startMinuteOfDay)
     }
 }

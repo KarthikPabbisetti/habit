@@ -12,8 +12,10 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.habit.app.ui.theme.HabitPalette
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.io.IOException
+import java.util.Base64
 
 val Context.habitUserPreferencesDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "habit_user_preferences"
@@ -110,6 +112,144 @@ class UserPreferencesRepository(
         dataStore.edit { it[Keys.WIDGET_TODAY_ONLY] = enabled }
     }
 
+    suspend fun getSeriesHighWaterEpochDays(): Map<String, Long> {
+        val prefs = readPreferencesOnce()
+        return decodeSeriesHighWaterMap(prefs[Keys.SERIES_HIGH_WATER_MAP])
+    }
+
+    suspend fun getSeriesHighWaterEpochDay(seriesId: String): Long? {
+        return getSeriesHighWaterEpochDays()[seriesId]
+    }
+
+    suspend fun recordSeriesHighWaterEpochDay(seriesId: String, epochDay: Long) {
+        if (seriesId.isBlank()) return
+        dataStore.edit { prefs ->
+            val current = decodeSeriesHighWaterMap(prefs[Keys.SERIES_HIGH_WATER_MAP]).toMutableMap()
+            val existing = current[seriesId]
+            if (existing == null || epochDay > existing) {
+                current[seriesId] = epochDay
+                prefs[Keys.SERIES_HIGH_WATER_MAP] = encodeSeriesHighWaterMap(current)
+            }
+        }
+    }
+
+    suspend fun removeSeriesHighWaterEpochDay(seriesId: String) {
+        if (seriesId.isBlank()) return
+        dataStore.edit { prefs ->
+            val current = decodeSeriesHighWaterMap(prefs[Keys.SERIES_HIGH_WATER_MAP]).toMutableMap()
+            if (current.remove(seriesId) != null) {
+                if (current.isEmpty()) {
+                    prefs.remove(Keys.SERIES_HIGH_WATER_MAP)
+                } else {
+                    prefs[Keys.SERIES_HIGH_WATER_MAP] = encodeSeriesHighWaterMap(current)
+                }
+            }
+        }
+    }
+
+    suspend fun clearSeriesHighWaterEpochDays() {
+        dataStore.edit { it.remove(Keys.SERIES_HIGH_WATER_MAP) }
+    }
+
+    suspend fun getSnoozeAlarmSoundMap(): Map<Int, Boolean> {
+        val prefs = readPreferencesOnce()
+        return decodeSnoozeAlarmSoundMap(prefs[Keys.SNOOZE_ALARM_SOUND_MAP])
+    }
+
+    suspend fun setSnoozeUseAlarmSound(requestCode: Int, useAlarmSound: Boolean) {
+        dataStore.edit { prefs ->
+            val current = decodeSnoozeAlarmSoundMap(prefs[Keys.SNOOZE_ALARM_SOUND_MAP]).toMutableMap()
+            if (current[requestCode] != useAlarmSound) {
+                current[requestCode] = useAlarmSound
+                prefs[Keys.SNOOZE_ALARM_SOUND_MAP] = encodeSnoozeAlarmSoundMap(current)
+            }
+        }
+    }
+
+    suspend fun retainSnoozeAlarmSoundCodes(activeCodes: Set<Int>) {
+        dataStore.edit { prefs ->
+            val raw = prefs[Keys.SNOOZE_ALARM_SOUND_MAP] ?: return@edit
+            val current = decodeSnoozeAlarmSoundMap(raw)
+            val filtered = current.filterKeys { it in activeCodes }
+            if (filtered.size != current.size) {
+                if (filtered.isEmpty()) {
+                    prefs.remove(Keys.SNOOZE_ALARM_SOUND_MAP)
+                } else {
+                    prefs[Keys.SNOOZE_ALARM_SOUND_MAP] = encodeSnoozeAlarmSoundMap(filtered)
+                }
+            }
+        }
+    }
+
+    suspend fun clearSnoozeAlarmSoundMap() {
+        dataStore.edit { it.remove(Keys.SNOOZE_ALARM_SOUND_MAP) }
+    }
+
+    private suspend fun readPreferencesOnce(): Preferences = dataStore.data
+        .catch { exception ->
+            if (exception is IOException) {
+                emit(emptyPreferences())
+            } else {
+                throw exception
+            }
+        }
+        .first()
+
+    private fun encodeSeriesHighWaterMap(map: Map<String, Long>): String {
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        return map.entries
+            .sortedBy { it.key }
+            .joinToString(separator = ",") { (seriesId, epochDay) ->
+                val encodedId = encoder.encodeToString(seriesId.toByteArray(Charsets.UTF_8))
+                "$encodedId:$epochDay"
+            }
+    }
+
+    private fun decodeSeriesHighWaterMap(raw: String?): Map<String, Long> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val decoder = Base64.getUrlDecoder()
+        val result = linkedMapOf<String, Long>()
+        raw.split(',').forEach { entry ->
+            val sep = entry.indexOf(':')
+            if (sep <= 0 || sep >= entry.lastIndex) return@forEach
+            val encodedId = entry.substring(0, sep)
+            val epochDay = entry.substring(sep + 1).toLongOrNull() ?: return@forEach
+            val seriesId = try {
+                String(decoder.decode(encodedId), Charsets.UTF_8)
+            } catch (_: IllegalArgumentException) {
+                return@forEach
+            }
+            if (seriesId.isNotBlank()) {
+                result[seriesId] = epochDay
+            }
+        }
+        return result
+    }
+
+    private fun encodeSnoozeAlarmSoundMap(map: Map<Int, Boolean>): String =
+        map.entries
+            .sortedBy { it.key }
+            .joinToString(separator = ",") { (code, useAlarm) ->
+                "$code:${if (useAlarm) "1" else "0"}"
+            }
+
+    private fun decodeSnoozeAlarmSoundMap(raw: String?): Map<Int, Boolean> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val result = linkedMapOf<Int, Boolean>()
+        raw.split(',').forEach { entry ->
+            val sep = entry.indexOf(':')
+            if (sep <= 0 || sep >= entry.lastIndex) return@forEach
+            val code = entry.substring(0, sep).toIntOrNull() ?: return@forEach
+            val flag = when (entry.substring(sep + 1)) {
+                "1" -> true
+                "0" -> false
+                else -> return@forEach
+            }
+            result[code] = flag
+        }
+        return result
+    }
+
     private fun mapPreferences(prefs: Preferences): UserPreferences {
         return UserPreferences(
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
@@ -149,5 +289,7 @@ class UserPreferencesRepository(
         val ALL_DAY_ALERT_MINUTE_OF_DAY = intPreferencesKey("all_day_alert_minute_of_day")
         val ALARM_SNOOZE_MINUTES = intPreferencesKey("alarm_snooze_minutes")
         val WIDGET_TODAY_ONLY = booleanPreferencesKey("widget_today_only")
+        val SERIES_HIGH_WATER_MAP = stringPreferencesKey("series_high_water_map")
+        val SNOOZE_ALARM_SOUND_MAP = stringPreferencesKey("snooze_alarm_sound_map")
     }
 }

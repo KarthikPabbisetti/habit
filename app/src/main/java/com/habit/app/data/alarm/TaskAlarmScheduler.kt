@@ -55,19 +55,19 @@ class TaskAlarmScheduler(
 
         val windowEndMillis = nowMillis + AlertTriggerCalculator.ROLLING_WINDOW_MILLIS
         val existingLogs = alertLogDao.getAllLogsOnce()
-        val activeTasksById = tasks
-            .map { it.task }
-            .filter { !it.isCompleted && it.dateEpochDay != null }
-            .associateBy { it.id }
+        val activeTaskDetailsById = tasks
+            .filter { !it.task.isCompleted && it.task.dateEpochDay != null }
+            .associateBy { it.task.id }
 
-        val retainedSnoozeCodes = existingLogs
+        val retainedSnoozeLogs = existingLogs
             .filter { log ->
                 AlertTriggerCalculator.isSnoozeLog(log) &&
                     !log.wasFired &&
                     log.triggerAtMillis > nowMillis &&
                     log.triggerAtMillis <= windowEndMillis &&
-                    log.taskId in activeTasksById
+                    log.taskId in activeTaskDetailsById
             }
+        val retainedSnoozeCodes = retainedSnoozeLogs
             .map { it.requestCode }
             .toSet()
 
@@ -84,6 +84,8 @@ class TaskAlarmScheduler(
         if (staleRequestCodes.isNotEmpty()) {
             alertLogDao.deleteByRequestCodes(staleRequestCodes)
         }
+        userPreferencesRepository.retainSnoozeAlarmSoundCodes(retainedSnoozeCodes)
+        val snoozeSoundMap = userPreferencesRepository.getSnoozeAlarmSoundMap()
 
         // Schedule active alarms and mirror them into scheduled_alert_logs
         val manager = alarmManager
@@ -96,7 +98,30 @@ class TaskAlarmScheduler(
             alertLogDao.upsertLogs(plannedAlarms.map { it.toLogEntity() })
         }
 
-        plannedAlarms.size + retainedSnoozeCodes.size
+        // Re-register retained unfired future snoozes with AlarmManager so they survive
+        // reboot, time/timezone changes, and package updates.
+        retainedSnoozeLogs.forEach { log ->
+            val details = activeTaskDetailsById[log.taskId] ?: return@forEach
+            val useAlarmSound = snoozeSoundMap[log.requestCode]
+                ?: details.alerts.any { it.useAlarmSound }
+            val snoozeAlarm = PlannedAlarm(
+                requestCode = log.requestCode,
+                taskId = log.taskId,
+                taskTitle = log.taskTitle.ifBlank { details.task.title },
+                triggerAtMillis = log.triggerAtMillis,
+                label = log.label,
+                useAlarmSound = useAlarmSound,
+                isAllDaySummary = false,
+                expectedDateEpochDay = details.task.dateEpochDay,
+                expectedCreatedAtMillis = details.task.createdAtMillis,
+                expectedStartMinuteOfDay = details.task.startMinuteOfDay
+            )
+            if (manager != null) {
+                scheduleSingleAlarm(manager, snoozeAlarm)
+            }
+        }
+
+        plannedAlarms.size + retainedSnoozeLogs.size
     }
 
     /**
@@ -123,6 +148,7 @@ class TaskAlarmScheduler(
             scheduleSingleAlarm(manager, snoozeAlarm)
         }
         alertLogDao.upsertLog(snoozeAlarm.toLogEntity())
+        userPreferencesRepository.setSnoozeUseAlarmSound(snoozeAlarm.requestCode, useAlarmSound)
         snoozeAlarm
     }
 

@@ -10,6 +10,7 @@ import com.habit.app.data.db.TaskDao
 import com.habit.app.data.db.TaskDateColorDot
 import com.habit.app.data.db.TaskEntity
 import com.habit.app.data.db.TaskWithDetails
+import com.habit.app.data.prefs.UserPreferencesRepository
 import com.habit.app.domain.RecurrenceEditScope
 import com.habit.app.domain.RecurrenceEngine
 import com.habit.app.domain.ShiftSnapshotEntry
@@ -28,7 +29,8 @@ class TaskRepository(
     private val alertLogDao: ScheduledAlertLogDao,
     private val onScheduleChanged: (() -> Unit)? = null,
     private val onCancelAlarmRequestCodes: ((List<Int>) -> Unit)? = null,
-    private val database: AppDatabase? = null
+    private val database: AppDatabase? = null,
+    private val userPreferencesRepository: UserPreferencesRepository? = null
 ) {
     private val materializeMutex = Mutex()
 
@@ -59,6 +61,19 @@ class TaskRepository(
             onCancelAlarmRequestCodes?.invoke(requestCodes)
         }
         alertLogDao.deleteLogsForSeriesFromDate(seriesId, fromEpochDay)
+    }
+
+    private suspend fun recordSeriesHighWater(seriesId: String, epochDay: Long) {
+        userPreferencesRepository?.recordSeriesHighWaterEpochDay(seriesId, epochDay)
+    }
+
+    private suspend fun cleanupHighWaterIfSeriesInactive(seriesId: String) {
+        val prefsRepo = userPreferencesRepository ?: return
+        val hasActiveRows = taskDao.getRecurringSeriesRows(seriesId)
+            .any { RecurrenceEngine.isRecurring(it.recurrenceRule) }
+        if (!hasActiveRows) {
+            prefsRepo.removeSeriesHighWaterEpochDay(seriesId)
+        }
     }
 
     private suspend fun ensureNoDuplicateSeriesOccurrence(task: TaskEntity) {
@@ -195,18 +210,37 @@ class TaskRepository(
             dateEpochDay = targetDate,
             startMinuteOfDay = targetStart
         )
+        val origSeriesId = existing.task.recurrenceSeriesId
+        val origDate = existing.task.dateEpochDay
+        val wasRecurring = origSeriesId != null && origDate != null &&
+            RecurrenceEngine.isRecurring(existing.task.recurrenceRule)
+        if (mode == TaskScheduleMode.INBOX && wasRecurring) {
+            recordSeriesHighWater(origSeriesId, origDate)
+        }
         ensureNoDuplicateSeriesOccurrence(converted)
         taskDao.updateTask(converted)
         if (mode == TaskScheduleMode.INBOX) {
             cancelAndDeleteAlertLogsForTask(taskId)
+            if (wasRecurring) {
+                cleanupHighWaterIfSeriesInactive(origSeriesId)
+            }
         }
         notifyScheduleChanged()
         return true
     }
 
     suspend fun deleteTask(taskId: Long) {
+        val existing = taskDao.getTaskWithDetails(taskId)?.task
+        val seriesId = existing?.recurrenceSeriesId
+        val dateEpochDay = existing?.dateEpochDay
+        if (seriesId != null && dateEpochDay != null && RecurrenceEngine.isRecurring(existing.recurrenceRule)) {
+            recordSeriesHighWater(seriesId, dateEpochDay)
+        }
         cancelAndDeleteAlertLogsForTask(taskId)
         taskDao.deleteTaskById(taskId)
+        if (seriesId != null) {
+            cleanupHighWaterIfSeriesInactive(seriesId)
+        }
         notifyScheduleChanged()
     }
 
@@ -227,6 +261,14 @@ class TaskRepository(
                 val existing = taskDao.getTaskWithDetails(update.taskId)?.task ?: return@forEach
                 val oldDate = existing.dateEpochDay ?: return@forEach
                 val oldStart = existing.startMinuteOfDay ?: return@forEach
+                if (update.newDateEpochDay != oldDate && existing.recurrenceSeriesId != null) {
+                    ensureNoDuplicateSeriesOccurrence(
+                        existing.copy(
+                            dateEpochDay = update.newDateEpochDay,
+                            startMinuteOfDay = update.newStartMinuteOfDay
+                        )
+                    )
+                }
                 snapshot.add(
                     ShiftSnapshotEntry(
                         taskId = existing.id,
@@ -317,6 +359,7 @@ class TaskRepository(
         cancelAndDeleteAlertLogsForSeriesFromDate(seriesId, dateEpochDay)
         taskDao.deleteSeriesFromDate(seriesId, dateEpochDay)
         taskDao.stopSeriesBeforeDate(seriesId, dateEpochDay)
+        cleanupHighWaterIfSeriesInactive(seriesId)
         notifyScheduleChanged()
     }
 
@@ -363,6 +406,7 @@ class TaskRepository(
             val seriesId = toInsert.recurrenceSeriesId
             val startEpochDay = toInsert.dateEpochDay
             if (isScheduledRecurring && seriesId != null && startEpochDay != null) {
+                recordSeriesHighWater(seriesId, startEpochDay)
                 val rangeEnd = maxOf(LocalDate.ofEpochDay(startEpochDay), today).plusDays(horizonDays)
                 materializeSeriesThrough(
                     seriesId = seriesId,
@@ -398,13 +442,32 @@ class TaskRepository(
                 taskDao.stopSeriesBeforeDate(origSeriesId, origDate)
                 cancelAndDeleteAlertLogsForSeriesFromDate(origSeriesId, origDate + 1L)
                 taskDao.deleteSeriesAfterDate(origSeriesId, origDate)
+            } else if (wasRecurring) {
+                recordSeriesHighWater(origSeriesId, origDate)
             }
             cancelAndDeleteAlertLogsForTask(inboxTask.id)
-            return taskDao.upsertTaskWithDetails(inboxTask, subtasks, alerts)
-                .also { notifyScheduleChanged() }
+            val savedId = taskDao.upsertTaskWithDetails(inboxTask, subtasks, alerts)
+            if (wasRecurring) {
+                cleanupHighWaterIfSeriesInactive(origSeriesId)
+            }
+            notifyScheduleChanged()
+            return savedId
         }
 
         if (scope == RecurrenceEditScope.THIS_ONLY) {
+            if (wasRecurring) {
+                recordSeriesHighWater(origSeriesId, origDate)
+                val detachedTask = TaskValidator.validateAndNormalize(
+                    validatedTask.copy(
+                        recurrenceRule = RecurrenceEngine.RULE_ONCE,
+                        recurrenceSeriesId = null
+                    )
+                )
+                val savedId = taskDao.upsertTaskWithDetails(detachedTask, subtasks, alerts)
+                cleanupHighWaterIfSeriesInactive(origSeriesId)
+                notifyScheduleChanged()
+                return savedId
+            }
             val updatedTask = TaskValidator.validateAndNormalize(
                 validatedTask.copy(
                     recurrenceSeriesId = if (nowRecurring) {
@@ -449,6 +512,7 @@ class TaskRepository(
             taskDao.stopSeriesBeforeDate(origSeriesId, origDate)
             cancelAndDeleteAlertLogsForSeriesFromDate(origSeriesId, origDate + 1L)
             taskDao.deleteSeriesAfterDate(origSeriesId, origDate)
+            cleanupHighWaterIfSeriesInactive(origSeriesId)
             val stopped = TaskValidator.validateAndNormalize(
                 validatedTask.copy(
                     recurrenceRule = RecurrenceEngine.RULE_ONCE,
@@ -494,6 +558,7 @@ class TaskRepository(
             taskDao.stopSeriesBeforeDate(origSeriesId, origDate)
             cancelAndDeleteAlertLogsForSeriesFromDate(origSeriesId, origDate + 1L)
             taskDao.deleteSeriesAfterDate(origSeriesId, origDate)
+            cleanupHighWaterIfSeriesInactive(origSeriesId)
 
             val newSeriesId = UUID.randomUUID().toString()
             val updatedTarget = TaskValidator.validateAndNormalize(
@@ -504,6 +569,7 @@ class TaskRepository(
 
             val newStartEpochDay = updatedTarget.dateEpochDay
             if (newStartEpochDay != null) {
+                recordSeriesHighWater(newSeriesId, newStartEpochDay)
                 val anchorDate = LocalDate.ofEpochDay(newStartEpochDay)
                 val rangeEnd = maxOf(anchorDate, today).plusDays(horizonDays)
                 materializeSeriesThrough(
@@ -573,15 +639,24 @@ class TaskRepository(
             }
             .toSet()
 
+        val storedHighWater = userPreferencesRepository?.getSeriesHighWaterEpochDay(seriesId)
+        val maxExistingEpochDay = activeRows.mapNotNull { it.dateEpochDay }.maxOrNull()
+
         val missingInstances = RecurrenceEngine.buildMissingInstances(
             existingSeriesRows = activeRows,
             rangeStart = rangeStart,
             rangeEnd = rangeEnd,
             existingKeys = existingKeys,
             nowMillis = nowMillis,
-            allowBackfill = false
+            allowBackfill = false,
+            storedHighWaterEpochDay = storedHighWater
         )
-        if (missingInstances.isEmpty()) return 0
+        if (missingInstances.isEmpty()) {
+            if (maxExistingEpochDay != null && (storedHighWater == null || maxExistingEpochDay > storedHighWater)) {
+                recordSeriesHighWater(seriesId, maxExistingEpochDay)
+            }
+            return 0
+        }
 
         val templateDetails = taskDao.getTaskWithDetails(activeRows.last().id)
         val templateSubtasks = templateDetails?.subtasks
@@ -593,6 +668,7 @@ class TaskRepository(
             .orEmpty()
 
         var insertedCount = 0
+        var highestMaterializedEpochDay = maxExistingEpochDay
         missingInstances.forEach { instance ->
             val validated = TaskValidator.validateAndNormalize(instance)
             val key = validated.recurrenceSeriesId?.let { sid ->
@@ -609,7 +685,15 @@ class TaskRepository(
                     alerts = templateAlerts
                 )
             }
+            val insertedDay = validated.dateEpochDay
+            if (insertedDay != null && (highestMaterializedEpochDay == null || insertedDay > highestMaterializedEpochDay!!)) {
+                highestMaterializedEpochDay = insertedDay
+            }
             insertedCount++
+        }
+        val finalHighWater = highestMaterializedEpochDay
+        if (finalHighWater != null && (storedHighWater == null || finalHighWater > storedHighWater)) {
+            recordSeriesHighWater(seriesId, finalHighWater)
         }
         return insertedCount
     }
@@ -627,7 +711,11 @@ class TaskRepository(
                 "wakeUpMinuteOfDay must be in ${TaskValidator.MIN_START_MINUTE}..${TaskValidator.MAX_START_MINUTE}, got $wakeUpMinuteOfDay."
             }
             taskDao.updateSystemAnchorStartMinute(
-                title = SystemAnchorFactory.RISE_AND_SHINE_TITLE,
+                seriesId = SystemAnchorFactory.WAKE_ANCHOR_SERIES_ID,
+                otherSeriesId = SystemAnchorFactory.SLEEP_ANCHOR_SERIES_ID,
+                fallbackIconKey = SystemAnchorFactory.WAKE_ANCHOR_ICON_KEY,
+                fallbackTitle = SystemAnchorFactory.RISE_AND_SHINE_TITLE,
+                otherFallbackTitle = SystemAnchorFactory.WIND_DOWN_TITLE,
                 fromEpochDay = fromEpochDay,
                 newStartMinuteOfDay = wakeUpMinuteOfDay
             )
@@ -637,7 +725,11 @@ class TaskRepository(
                 "sleepMinuteOfDay must be in ${TaskValidator.MIN_START_MINUTE}..${TaskValidator.MAX_START_MINUTE}, got $sleepMinuteOfDay."
             }
             taskDao.updateSystemAnchorStartMinute(
-                title = SystemAnchorFactory.WIND_DOWN_TITLE,
+                seriesId = SystemAnchorFactory.SLEEP_ANCHOR_SERIES_ID,
+                otherSeriesId = SystemAnchorFactory.WAKE_ANCHOR_SERIES_ID,
+                fallbackIconKey = SystemAnchorFactory.SLEEP_ANCHOR_ICON_KEY,
+                fallbackTitle = SystemAnchorFactory.WIND_DOWN_TITLE,
+                otherFallbackTitle = SystemAnchorFactory.RISE_AND_SHINE_TITLE,
                 fromEpochDay = fromEpochDay,
                 newStartMinuteOfDay = sleepMinuteOfDay
             )
@@ -661,11 +753,8 @@ class TaskRepository(
                 dateEpochDay = targetDateEpochDay ?: existing.task.dateEpochDay,
                 isCompleted = false,
                 isSystemAnchor = false,
-                recurrenceSeriesId = if (RecurrenceEngine.isRecurring(existing.task.recurrenceRule)) {
-                    UUID.randomUUID().toString()
-                } else {
-                    null
-                },
+                recurrenceRule = RecurrenceEngine.RULE_ONCE,
+                recurrenceSeriesId = null,
                 createdAtMillis = nowMillis
             )
         )

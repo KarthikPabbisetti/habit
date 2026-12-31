@@ -74,7 +74,8 @@ data class TaskEditorUiState(
     val notes: String = "",
     val durationPresets: List<Int> = DurationPresets.DEFAULT_PRESETS,
     val quickSuggestions: List<QuickSuggestion> = emptyList(),
-    val isSaving: Boolean = false
+    val isSaving: Boolean = false,
+    val errorMessage: String? = null
 ) {
     companion object {
         const val STEP_WHAT = 0
@@ -250,7 +251,7 @@ class TaskEditorViewModel(
     }
 
     fun updateTitle(title: String) {
-        _uiState.update { it.copy(title = title) }
+        _uiState.update { it.copy(title = title, errorMessage = null) }
     }
 
     fun updateIcon(iconKey: String) {
@@ -262,23 +263,23 @@ class TaskEditorViewModel(
     }
 
     fun updateScheduleMode(mode: ScheduleMode) {
-        _uiState.update { it.copy(scheduleMode = mode) }
+        _uiState.update { it.copy(scheduleMode = mode, errorMessage = null) }
     }
 
     fun updateDate(date: LocalDate) {
-        _uiState.update { it.copy(date = date) }
+        _uiState.update { it.copy(date = date, errorMessage = null) }
     }
 
     fun updateStartMinute(minute: Int) {
-        _uiState.update { it.copy(startMinute = minute.coerceIn(0, 1425)) }
+        _uiState.update { it.copy(startMinute = minute.coerceIn(0, 1425), errorMessage = null) }
     }
 
     fun updateDurationMinutes(minutes: Int) {
-        _uiState.update { it.copy(durationMinutes = minutes.coerceAtLeast(1)) }
+        _uiState.update { it.copy(durationMinutes = minutes.coerceAtLeast(1), errorMessage = null) }
     }
 
     fun updateRecurrenceRule(rule: String) {
-        _uiState.update { it.copy(recurrenceRule = rule) }
+        _uiState.update { it.copy(recurrenceRule = rule, errorMessage = null) }
     }
 
     fun addOrUpdateAlert(triggerType: String, offsetMinutes: Int, useAlarmSound: Boolean) {
@@ -366,7 +367,7 @@ class TaskEditorViewModel(
         val trimmedTitle = state.title.trim()
         if (trimmedTitle.isEmpty() || state.isSaving) return
 
-        _uiState.update { it.copy(isSaving = true) }
+        _uiState.update { it.copy(isSaving = true, errorMessage = null) }
         viewModelScope.launch {
             try {
                 val dateEpochDay = when (state.scheduleMode) {
@@ -427,6 +428,13 @@ class TaskEditorViewModel(
                     scope = scope
                 )
                 onSaved()
+            } catch (e: IllegalArgumentException) {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = e.message?.takeIf { msg -> msg.isNotBlank() }
+                            ?: "Could not save task. Please check the date, time, and recurrence settings."
+                    )
+                }
             } finally {
                 _uiState.update { it.copy(isSaving = false) }
             }

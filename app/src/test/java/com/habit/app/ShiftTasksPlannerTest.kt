@@ -174,8 +174,55 @@ class ShiftTasksPlannerTest {
         val movedLate = moveUpdates.first { it.taskId == 1L }
         val keptEarly = moveUpdates.first { it.taskId == 2L }
         assertEquals(todayEpochDay + 1L, movedLate.newDateEpochDay)
-        assertEquals(1320, movedLate.newStartMinuteOfDay)
+        assertEquals(ShiftTasksPlanner.DEFAULT_WAKE_UP_MINUTE, movedLate.newStartMinuteOfDay)
         assertEquals(todayEpochDay, keptEarly.newDateEpochDay)
         assertEquals(1260, keptEarly.newStartMinuteOfDay)
+    }
+
+    @Test
+    fun overflowingTasksPlaceSequentiallyAtWakeUpMinuteAndResolveRenamedSleepAnchor() {
+        val tasks = listOf(
+            taskWithDetails(id = 1L, title = "Late Prep", startMinute = 1290, durationMinutes = 60), // 21:30 + 60m -> 22:30
+            taskWithDetails(id = 2L, title = "Night Pack", startMinute = 1350, durationMinutes = 30), // 22:30 + 60m -> 23:30
+            taskWithDetails(
+                id = 3L,
+                title = "Lights Out",
+                startMinute = 1320,
+                durationMinutes = 15,
+                isSystemAnchor = true,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = SystemAnchorFactory.SLEEP_ANCHOR_SERIES_ID
+            ).let { it.copy(task = it.task.copy(iconKey = "moon")) }
+        )
+
+        val resolved = ShiftTasksPlanner.resolveWindDownMinute(
+            todayTasks = tasks,
+            todayEpochDay = todayEpochDay,
+            fallbackWindDownMinute = 1400
+        )
+        assertEquals(1320, resolved)
+
+        val plan = ShiftTasksPlanner.plan(
+            todayTasks = tasks,
+            todayEpochDay = todayEpochDay,
+            currentMinuteOfDay = 1260,
+            offset = ShiftOffset.PLUS_60,
+            fallbackWindDownMinute = 1400
+        )
+        assertEquals(2, plan.windDownOverflowCount)
+
+        val updates = ShiftTasksPlanner.buildUpdates(
+            todayEpochDay = todayEpochDay,
+            plan = plan,
+            selectedTaskIds = setOf(1L, 2L),
+            moveOverflowingToTomorrow = true,
+            wakeUpMinuteOfDay = 450 // 07:30
+        )
+        val firstMoved = updates.first { it.taskId == 1L }
+        val secondMoved = updates.first { it.taskId == 2L }
+        assertEquals(todayEpochDay + 1L, firstMoved.newDateEpochDay)
+        assertEquals(450, firstMoved.newStartMinuteOfDay) // 07:30, NOT 22:30
+        assertEquals(todayEpochDay + 1L, secondMoved.newDateEpochDay)
+        assertEquals(510, secondMoved.newStartMinuteOfDay) // 08:30 sequentially after 60m task
     }
 }

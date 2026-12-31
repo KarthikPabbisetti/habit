@@ -79,6 +79,7 @@ import com.habit.app.ui.screens.timeline.TimelineViewModel
 import com.habit.app.ui.theme.HabitPalette
 import com.habit.app.ui.theme.HabitTheme
 import com.habit.app.widget.TodayTimelineWidget
+import com.habit.app.widget.WidgetRefreshManager
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -163,7 +164,13 @@ class MainActivity : ComponentActivity() {
                                 container.alarmScheduler.cancelAlarms(codes)
                             },
                             onReconcileAlarmsNow = {
-                                container.alarmScheduler.syncAlarms()
+                                val today = LocalDate.now()
+                                container.taskRepository.materializeRecurringThrough(
+                                    rangeEnd = today.plusDays(RecurrenceEngine.DEFAULT_HORIZON_DAYS),
+                                    today = today
+                                )
+                                container.alarmScheduler.syncAlarms(today = today)
+                                WidgetRefreshManager.requestCoalescedRefresh(applicationContext)
                             },
                             openQuickAddRequest = openQuickAddSignal.value,
                             onOpenQuickAddConsumed = { openQuickAddSignal.value = false },
@@ -424,7 +431,8 @@ fun HabitMainShell(
                     onTaskClick = { details ->
                         actionTaskId = details.task.id
                     },
-                    defaultWindDownMinute = preferences.sleepMinuteOfDay
+                    defaultWindDownMinute = preferences.sleepMinuteOfDay,
+                    defaultWakeUpMinute = preferences.wakeUpMinuteOfDay
                 )
             }
             composable(HabitTab.SETTINGS.route) {

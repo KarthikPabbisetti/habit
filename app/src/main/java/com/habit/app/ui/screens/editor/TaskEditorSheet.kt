@@ -960,25 +960,46 @@ private fun DetailsStepContent(
             color = colors.canvas,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Button(
-                onClick = onSave,
-                enabled = state.title.isNotBlank() && !state.isSaving,
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = activeColor,
-                    contentColor = contrastingForeground(activeColor)
-                ),
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .imePadding()
-                    .padding(horizontal = 20.dp, vertical = 14.dp)
-                    .heightIn(min = 54.dp)
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = if (state.isEditMode) "Save Changes" else "Create Task",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
-                )
+                val errorText = state.errorMessage
+                if (errorText != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = errorText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+                Button(
+                    onClick = onSave,
+                    enabled = state.title.isNotBlank() && !state.isSaving,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = activeColor,
+                        contentColor = contrastingForeground(activeColor)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                ) {
+                    Text(
+                        text = if (state.isEditMode) "Save Changes" else "Create Task",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                }
             }
         }
     }

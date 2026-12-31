@@ -51,6 +51,7 @@ data class ShiftSheetState(
     val todayEpochDay: Long,
     val currentMinuteOfDay: Int,
     val fallbackWindDownMinute: Int,
+    val wakeUpMinuteOfDay: Int = ShiftTasksPlanner.DEFAULT_WAKE_UP_MINUTE,
     val selectedOffset: ShiftOffset,
     val selectedTaskIds: Set<Long>,
     val moveOverflowingToTomorrow: Boolean,
@@ -189,7 +190,10 @@ class TimelineViewModel(
         }
     }
 
-    fun openShiftSheet(fallbackWindDownMinute: Int = ShiftTasksPlanner.DEFAULT_WIND_DOWN_MINUTE) {
+    fun openShiftSheet(
+        fallbackWindDownMinute: Int = ShiftTasksPlanner.DEFAULT_WIND_DOWN_MINUTE,
+        wakeUpMinuteOfDay: Int = ShiftTasksPlanner.DEFAULT_WAKE_UP_MINUTE
+    ) {
         val today = _today.value
         val todayEpochDay = today.toEpochDay()
         val nowMinute = _currentMinuteOfDay.value
@@ -211,6 +215,7 @@ class TimelineViewModel(
             todayEpochDay = todayEpochDay,
             currentMinuteOfDay = nowMinute,
             fallbackWindDownMinute = fallbackWindDownMinute,
+            wakeUpMinuteOfDay = wakeUpMinuteOfDay,
             selectedOffset = ShiftOffset.PLUS_30,
             selectedTaskIds = defaultSelected,
             moveOverflowingToTomorrow = false,
@@ -280,7 +285,8 @@ class TimelineViewModel(
             todayEpochDay = current.todayEpochDay,
             plan = current.plan,
             selectedTaskIds = current.selectedTaskIds,
-            moveOverflowingToTomorrow = current.moveOverflowingToTomorrow
+            moveOverflowingToTomorrow = current.moveOverflowingToTomorrow,
+            wakeUpMinuteOfDay = current.wakeUpMinuteOfDay
         )
         _shiftSheetState.value = null
         if (updates.isEmpty()) return

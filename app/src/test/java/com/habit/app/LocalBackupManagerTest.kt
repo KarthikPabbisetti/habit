@@ -397,6 +397,8 @@ class LocalBackupManagerTest {
 
         val canceledCodes = mutableListOf<Int>()
         var reconciled = false
+        prefsRepo.recordSeriesHighWaterEpochDay("series-old", 99_999L)
+        prefsRepo.setSnoozeUseAlarmSound(1_100_000_001, true)
 
         LocalBackupManager.importBackup(
             backup = LocalBackupManager.parseFromJson(backupJson),
@@ -412,6 +414,8 @@ class LocalBackupManagerTest {
         assertEquals(1, allTasks.single().subtasks.size)
         assertEquals(1, allTasks.single().alerts.size)
         assertEquals(targetPrefs, prefsRepo.preferencesFlow.first())
+        assertTrue(prefsRepo.getSeriesHighWaterEpochDays().isEmpty())
+        assertTrue(prefsRepo.getSnoozeAlarmSoundMap().isEmpty())
         assertEquals(listOf(4242), canceledCodes)
         assertTrue(reconciled)
     }

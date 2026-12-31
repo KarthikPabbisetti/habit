@@ -64,8 +64,9 @@ data class ShiftPlanResult(
  * and ZERO automatic anchor jumping. Recurring routines and system anchors stay fixed.
  */
 object ShiftTasksPlanner {
+    const val DEFAULT_WAKE_UP_MINUTE = 480 // 08:00
     const val DEFAULT_WIND_DOWN_MINUTE = 1320 // 22:00
-    const val WIND_DOWN_TITLE = "Wind Down"
+    const val WIND_DOWN_TITLE = SystemAnchorFactory.WIND_DOWN_TITLE
 
     fun ceilToNearest5Minutes(minuteOfDay: Int): Int {
         val clamped = minuteOfDay.coerceIn(
@@ -99,14 +100,18 @@ object ShiftTasksPlanner {
         todayEpochDay: Long,
         fallbackWindDownMinute: Int = DEFAULT_WIND_DOWN_MINUTE
     ): Int {
-        val anchorMinute = todayTasks
+        val matchingAnchors = todayTasks
             .map { it.task }
-            .firstOrNull {
+            .filter {
                 it.dateEpochDay == todayEpochDay &&
-                    it.isSystemAnchor &&
-                    it.title == WIND_DOWN_TITLE &&
-                    it.startMinuteOfDay != null
+                    it.startMinuteOfDay != null &&
+                    SystemAnchorFactory.isSleepAnchor(it)
             }
+        val anchorMinute = (
+            matchingAnchors.firstOrNull {
+                it.recurrenceSeriesId == SystemAnchorFactory.SLEEP_ANCHOR_SERIES_ID
+            } ?: matchingAnchors.firstOrNull()
+            )
             ?.startMinuteOfDay
         return (anchorMinute ?: fallbackWindDownMinute).coerceIn(
             TaskValidator.MIN_START_MINUTE,
@@ -175,7 +180,7 @@ object ShiftTasksPlanner {
         // (unchecked candidates, recurring routines, and non-Wind-Down system anchors).
         // Wind Down overflow is reported separately via exceedsWindDown.
         val fixedObstacles = todayTimedIncomplete.filter { task ->
-            val isWindDownAnchor = task.isSystemAnchor && task.title == WIND_DOWN_TITLE
+            val isWindDownAnchor = SystemAnchorFactory.isSleepAnchor(task)
             !isWindDownAnchor && task.id !in activeSelection
         }
 
@@ -241,26 +246,35 @@ object ShiftTasksPlanner {
 
     /**
      * Builds the exact update list for applying the checked shifts.
-     * Overflowing tasks only move to Tomorrow when [moveOverflowingToTomorrow] is explicitly `true`.
+     * Overflowing tasks only move to Tomorrow when [moveOverflowingToTomorrow] is explicitly `true`,
+     * placed sequentially starting from [wakeUpMinuteOfDay].
      */
     fun buildUpdates(
         todayEpochDay: Long,
         plan: ShiftPlanResult,
         selectedTaskIds: Set<Long>,
-        moveOverflowingToTomorrow: Boolean
+        moveOverflowingToTomorrow: Boolean,
+        wakeUpMinuteOfDay: Int = DEFAULT_WAKE_UP_MINUTE
     ): List<ShiftTaskUpdate> {
+        var nextTomorrowStart = wakeUpMinuteOfDay.coerceIn(
+            TaskValidator.MIN_START_MINUTE,
+            TaskValidator.MAX_START_MINUTE
+        )
         return plan.candidates
             .filter { it.taskId in selectedTaskIds }
             .map { candidate ->
                 if (moveOverflowingToTomorrow && candidate.exceedsWindDown) {
-                    val rawTarget = candidate.oldStartMin + plan.effectiveDeltaMinutes
-                    val targetDate = todayEpochDay + 1L
-                    val wrappedStart = ((rawTarget % TimeFormatting.MINUTES_PER_DAY) + TimeFormatting.MINUTES_PER_DAY) %
-                        TimeFormatting.MINUTES_PER_DAY
+                    val targetStart = nextTomorrowStart.coerceIn(
+                        TaskValidator.MIN_START_MINUTE,
+                        TaskValidator.MAX_START_MINUTE
+                    )
+                    nextTomorrowStart = (targetStart + candidate.durationMinutes).coerceAtMost(
+                        TaskValidator.MAX_START_MINUTE
+                    )
                     ShiftTaskUpdate(
                         taskId = candidate.taskId,
-                        newDateEpochDay = targetDate,
-                        newStartMinuteOfDay = wrappedStart
+                        newDateEpochDay = todayEpochDay + 1L,
+                        newStartMinuteOfDay = targetStart
                     )
                 } else {
                     ShiftTaskUpdate(

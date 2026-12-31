@@ -219,12 +219,25 @@ interface TaskDao {
         UPDATE tasks
         SET startMinuteOfDay = :newStartMinuteOfDay
         WHERE isSystemAnchor = 1
-          AND title = :title
           AND dateEpochDay >= :fromEpochDay
+          AND (
+              recurrenceSeriesId = :seriesId
+              OR (
+                  (recurrenceSeriesId IS NULL OR recurrenceSeriesId != :otherSeriesId)
+                  AND (
+                      title = :fallbackTitle
+                      OR (iconKey = :fallbackIconKey AND title != :otherFallbackTitle)
+                  )
+              )
+          )
         """
     )
     suspend fun updateSystemAnchorStartMinute(
-        title: String,
+        seriesId: String,
+        otherSeriesId: String,
+        fallbackIconKey: String,
+        fallbackTitle: String,
+        otherFallbackTitle: String,
         fromEpochDay: Long,
         newStartMinuteOfDay: Int
     )

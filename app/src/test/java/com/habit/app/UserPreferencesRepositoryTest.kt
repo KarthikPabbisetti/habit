@@ -90,4 +90,40 @@ class UserPreferencesRepositoryTest {
         assertEquals(450, prefs.wakeUpMinuteOfDay)
         assertEquals(60, prefs.sleepMinuteOfDay)
     }
+
+    @Test
+    fun seriesHighWaterAndSnoozeAlarmSoundMapsRoundTripAndCleanUp() = runTest {
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { tempFolder.newFile("prefs_meta.preferences_pb") }
+        )
+        val repo = UserPreferencesRepository(dataStore)
+
+        repo.recordSeriesHighWaterEpochDay("series:with,special/chars", 20_500L)
+        repo.recordSeriesHighWaterEpochDay("series:with,special/chars", 20_490L) // must not regress
+        repo.recordSeriesHighWaterEpochDay("series-b", 20_510L)
+
+        assertEquals(20_500L, repo.getSeriesHighWaterEpochDay("series:with,special/chars"))
+        assertEquals(20_510L, repo.getSeriesHighWaterEpochDay("series-b"))
+
+        repo.removeSeriesHighWaterEpochDay("series-b")
+        assertNull(repo.getSeriesHighWaterEpochDay("series-b"))
+        assertEquals(20_500L, repo.getSeriesHighWaterEpochDay("series:with,special/chars"))
+
+        repo.clearSeriesHighWaterEpochDays()
+        assertTrue(repo.getSeriesHighWaterEpochDays().isEmpty())
+
+        repo.setSnoozeUseAlarmSound(1_100_000_001, true)
+        repo.setSnoozeUseAlarmSound(1_100_000_002, false)
+        assertEquals(
+            mapOf(1_100_000_001 to true, 1_100_000_002 to false),
+            repo.getSnoozeAlarmSoundMap()
+        )
+
+        repo.retainSnoozeAlarmSoundCodes(setOf(1_100_000_002))
+        assertEquals(mapOf(1_100_000_002 to false), repo.getSnoozeAlarmSoundMap())
+
+        repo.clearSnoozeAlarmSoundMap()
+        assertTrue(repo.getSnoozeAlarmSoundMap().isEmpty())
+    }
 }

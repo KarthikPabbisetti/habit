@@ -105,7 +105,8 @@ object RecurrenceEngine {
             }
             .toSet(),
         nowMillis: Long = System.currentTimeMillis(),
-        allowBackfill: Boolean = false
+        allowBackfill: Boolean = false,
+        storedHighWaterEpochDay: Long? = null
     ): List<TaskEntity> {
         val scheduledRows = existingSeriesRows
             .filter { it.recurrenceSeriesId != null && it.dateEpochDay != null && isRecurring(it.recurrenceRule) }
@@ -119,11 +120,17 @@ object RecurrenceEngine {
         val seriesId = templateRow.recurrenceSeriesId ?: return emptyList()
         val anchorDate = LocalDate.ofEpochDay(anchorRow.dateEpochDay ?: return emptyList())
         val maxExistingDate = LocalDate.ofEpochDay(templateRow.dateEpochDay ?: return emptyList())
+        val highWaterDate = storedHighWaterEpochDay?.let { LocalDate.ofEpochDay(it) }
+        val maxSeenDate = if (highWaterDate != null && highWaterDate.isAfter(maxExistingDate)) {
+            highWaterDate
+        } else {
+            maxExistingDate
+        }
 
         val projectionStart = if (allowBackfill) {
             maxOf(rangeStart, anchorDate)
         } else {
-            maxOf(rangeStart, maxExistingDate.plusDays(1))
+            maxOf(rangeStart, maxSeenDate.plusDays(1))
         }
 
         val candidateDates = generateOccurrenceDates(

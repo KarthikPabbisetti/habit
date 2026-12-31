@@ -373,6 +373,8 @@ object LocalBackupManager {
         userPreferencesRepository.setAllDayAlertMinuteOfDay(prefs.allDayAlertMinuteOfDay)
         userPreferencesRepository.setAlarmSnoozeMinutes(prefs.alarmSnoozeMinutes)
         userPreferencesRepository.setWidgetTodayOnly(prefs.widgetTodayOnly)
+        userPreferencesRepository.clearSeriesHighWaterEpochDays()
+        userPreferencesRepository.clearSnoozeAlarmSoundMap()
 
         onReconcileAlarms?.invoke()
     }

@@ -4,7 +4,6 @@ import com.habit.app.domain.SystemAnchorFactory
 import com.habit.app.domain.TimeFormatting
 import com.habit.app.ui.components.TaskIcons
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -60,7 +59,7 @@ class OnboardingDomainTest {
         assertEquals(450, rise.startMinuteOfDay)
         assertEquals(15, rise.durationMinutes)
         assertEquals("DAILY", rise.recurrenceRule)
-        assertNotNull(rise.recurrenceSeriesId)
+        assertEquals(SystemAnchorFactory.WAKE_ANCHOR_SERIES_ID, rise.recurrenceSeriesId)
         assertTrue(rise.isSystemAnchor)
         assertEquals(TaskIcons.specFor("alarm").key, rise.iconKey)
 
@@ -72,7 +71,7 @@ class OnboardingDomainTest {
         assertEquals(1350, windDown.startMinuteOfDay)
         assertEquals(15, windDown.durationMinutes)
         assertEquals("DAILY", windDown.recurrenceRule)
-        assertNotNull(windDown.recurrenceSeriesId)
+        assertEquals(SystemAnchorFactory.SLEEP_ANCHOR_SERIES_ID, windDown.recurrenceSeriesId)
         assertTrue(windDown.isSystemAnchor)
         assertEquals(TaskIcons.specFor("sleep").key, windDown.iconKey)
     }

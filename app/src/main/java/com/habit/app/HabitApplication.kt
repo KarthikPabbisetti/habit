@@ -43,7 +43,8 @@ class AppContainer(context: Context) {
             onCancelAlarmRequestCodes = { requestCodes ->
                 alarmScheduler.cancelAlarms(requestCodes)
             },
-            database = database
+            database = database,
+            userPreferencesRepository = userPreferencesRepository
         )
     }
 
