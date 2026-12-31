@@ -44,6 +44,17 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
+ * Returns the index in [minutes] matching [selectedMinute], falling back to the nearest value
+ * rather than index `0` (`00:00`) when no exact match exists.
+ */
+fun findNearestMinuteIndex(minutes: List<Int>, selectedMinute: Int): Int {
+    if (minutes.isEmpty()) return 0
+    val exactIndex = minutes.indexOf(selectedMinute)
+    if (exactIndex >= 0) return exactIndex
+    return minutes.indices.minByOrNull { abs(minutes[it] - selectedMinute) } ?: 0
+}
+
+/**
  * Smooth snap-scrolling vertical wheel picker displaying [minutes] (values in `0..1439`).
  * The centered item rests inside a rounded selection pill colored with [pillColor].
  */
@@ -65,39 +76,59 @@ fun TimeWheelPicker(
 
     val halfVisibleCount = visibleRowCount / 2
     val initialIndex = remember(minutes) {
-        minutes.indexOf(selectedMinute).takeIf { it >= 0 } ?: 0
+        findNearestMinuteIndex(minutes, selectedMinute)
     }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
     val snapFlingBehavior = rememberSnapFlingBehavior(lazyListState = listState)
     val coroutineScope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     val currentOnSelected by rememberUpdatedState(onMinuteSelected)
+    val currentSelectedMinute by rememberUpdatedState(selectedMinute)
+    var isProgrammaticScroll by remember { mutableStateOf(false) }
 
-    val centeredIndex by remember(minutes, initialIndex) {
+    val centeredIndex by remember(minutes) {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
             val visibleItems = layoutInfo.visibleItemsInfo
             if (visibleItems.isEmpty()) {
-                initialIndex
+                findNearestMinuteIndex(minutes, currentSelectedMinute)
             } else {
                 val viewportCenter =
                     (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
                 visibleItems.minByOrNull { item ->
                     abs((item.offset + item.size / 2) - viewportCenter)
-                }?.index?.coerceIn(0, minutes.lastIndex) ?: initialIndex
+                }?.index?.coerceIn(0, minutes.lastIndex)
+                    ?: findNearestMinuteIndex(minutes, currentSelectedMinute)
+            }
+        }
+    }
+
+    LaunchedEffect(selectedMinute, minutes) {
+        val targetIndex = findNearestMinuteIndex(minutes, selectedMinute)
+        if (targetIndex != centeredIndex && !listState.isScrollInProgress) {
+            isProgrammaticScroll = true
+            try {
+                listState.scrollToItem(targetIndex)
+            } finally {
+                isProgrammaticScroll = false
             }
         }
     }
 
     var hasEmittedInitial by remember { mutableStateOf(false) }
     LaunchedEffect(centeredIndex) {
-        val minute = minutes[centeredIndex]
-        if (hasEmittedInitial) {
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        } else {
+        if (!hasEmittedInitial) {
             hasEmittedInitial = true
+            return@LaunchedEffect
         }
-        currentOnSelected(minute)
+        if (isProgrammaticScroll) {
+            return@LaunchedEffect
+        }
+        val minute = minutes[centeredIndex]
+        if (minute != currentSelectedMinute) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            currentOnSelected(minute)
+        }
     }
 
     val colors = HabitTheme.colors

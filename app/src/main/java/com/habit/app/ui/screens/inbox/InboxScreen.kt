@@ -60,6 +60,7 @@ import com.habit.app.data.db.TaskWithDetails
 import com.habit.app.domain.TimeFormatting
 import com.habit.app.ui.components.ScheduleInboxTaskSheet
 import com.habit.app.ui.components.TaskIcons
+import com.habit.app.ui.theme.HabitPalette
 import com.habit.app.ui.theme.HabitTheme
 import com.habit.app.ui.theme.parseHexColor
 
@@ -69,6 +70,7 @@ fun InboxScreen(
     unreadCount: Int,
     onAddInboxTask: () -> Unit,
     onTaskClick: (TaskWithDetails) -> Unit,
+    defaultAccentColorHex: String = HabitPalette.DEFAULT_ACCENT_HEX,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -117,7 +119,7 @@ fun InboxScreen(
                 onValueChange = viewModel::updateQuickAddText,
                 onSubmit = {
                     if (quickAddText.isNotBlank()) {
-                        viewModel.submitQuickAdd()
+                        viewModel.submitQuickAdd(colorHex = defaultAccentColorHex)
                         focusManager.clearFocus()
                     }
                 },

@@ -91,6 +91,22 @@ object TimeFormatting {
     fun buildQuarterHourSlots(): List<Int> = (0 until MINUTES_PER_DAY step 15).toList()
 
     /**
+     * Returns [baseSlots] sorted ascending, ensuring [exactMinute] (clamped to `0..1439`)
+     * is present even if it falls off a 15-minute boundary (e.g., `07:35` or `10:10`).
+     */
+    fun buildSlotsIncluding(
+        exactMinute: Int,
+        baseSlots: List<Int> = buildQuarterHourSlots()
+    ): List<Int> {
+        val clamped = exactMinute.coerceIn(0, MINUTES_PER_DAY - 1)
+        return if (clamped in baseSlots) {
+            baseSlots
+        } else {
+            (baseSlots + clamped).distinct().sorted()
+        }
+    }
+
+    /**
      * Snaps [minuteOfDay] to the nearest 15-minute slot within `0..1425`.
      */
     fun snapToNearest15Minutes(minuteOfDay: Int): Int {

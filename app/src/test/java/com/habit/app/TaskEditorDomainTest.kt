@@ -7,6 +7,7 @@ import com.habit.app.domain.AlertFormatting
 import com.habit.app.domain.DurationPresets
 import com.habit.app.domain.TimeFormatting
 import com.habit.app.domain.TimelineBuilder
+import com.habit.app.ui.components.findNearestMinuteIndex
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -113,5 +114,31 @@ class TaskEditorDomainTest {
         assertEquals("30 min", TimeFormatting.formatVerboseDuration(30))
         assertEquals("1 h", TimeFormatting.formatVerboseDuration(60))
         assertEquals("1 h 30 min", TimeFormatting.formatVerboseDuration(90))
+    }
+
+    @Test
+    fun timeWheelNearestIndexMatchesExactNonQuarterHourAndOutOfRangeWithoutResettingToZero() {
+        val quarterHours = TimeFormatting.buildQuarterHourSlots()
+
+        // Exact match: 09:00 (540) -> index 36
+        assertEquals(36, findNearestMinuteIndex(quarterHours, 540))
+
+        // Non-15m match: 07:35 (455) -> nearest is 07:30 (450, index 30), NEVER index 0 (00:00)
+        assertEquals(30, findNearestMinuteIndex(quarterHours, 455))
+        assertEquals(450, quarterHours[findNearestMinuteIndex(quarterHours, 455)])
+
+        // Non-15m match: 10:10 (610) -> nearest is 10:15 (615, index 41)
+        assertEquals(41, findNearestMinuteIndex(quarterHours, 610))
+        assertEquals(615, quarterHours[findNearestMinuteIndex(quarterHours, 610)])
+
+        // Out-of-range clamp: negative -> index 0; > 1425 -> last index (95 = 23:45)
+        assertEquals(0, findNearestMinuteIndex(quarterHours, -25))
+        assertEquals(quarterHours.lastIndex, findNearestMinuteIndex(quarterHours, 1500))
+
+        // Including an exact 5-minute anchor preserves exact match in sorted wheel slots
+        val withAnchor = TimeFormatting.buildSlotsIncluding(455, quarterHours)
+        assertEquals(97, withAnchor.size)
+        assertEquals(455, withAnchor[findNearestMinuteIndex(withAnchor, 455)])
+        assertTrue(withAnchor.zipWithNext().all { (a, b) -> a < b })
     }
 }

@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,6 +58,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -173,47 +175,58 @@ fun TaskEditorScreen(
                 }
             }
 
-            AnimatedContent(
-                targetState = state.currentStep,
-                transitionSpec = {
-                    val forward = targetState > initialState
-                    (slideInHorizontally(tween(240)) { if (forward) it / 3 else -it / 3 } +
-                        fadeIn(tween(200))) togetherWith
-                        (slideOutHorizontally(tween(240)) { if (forward) -it / 3 else it / 3 } +
-                            fadeOut(tween(160)))
-                },
-                label = "task_editor_steps",
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            ) { step ->
-                if (step == TaskEditorUiState.STEP_WHAT && !state.isEditMode) {
-                    WhatStepContent(
-                        state = state,
-                        activeColor = activeColor,
-                        onOpenIconPicker = { showIconSheet = true },
-                        onTitleChange = viewModel::updateTitle,
-                        onApplySuggestion = viewModel::applyQuickSuggestion,
-                        onContinue = viewModel::goToDetails
-                    )
-                } else {
-                    DetailsStepContent(
-                        state = state,
-                        activeColor = activeColor,
-                        onOpenIconPicker = { showIconSheet = true },
-                        onOpenDatePicker = { showDateSheet = true },
-                        onOpenDurationPicker = { showDurationSheet = true },
-                        onOpenColorPicker = { showColorDialog = true },
-                        onOpenAddAlert = { showAddAlertSheet = true },
-                        viewModel = viewModel,
-                        onSave = {
-                            if (state.isEditMode && state.wasOriginallyRecurring) {
-                                showRecurrenceEditScopeDialog = true
-                            } else {
-                                viewModel.saveTask(onSaved = onDismiss)
+            if (!state.isInitialized) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(color = activeColor)
+                }
+            } else {
+                AnimatedContent(
+                    targetState = state.currentStep,
+                    transitionSpec = {
+                        val forward = targetState > initialState
+                        (slideInHorizontally(tween(240)) { if (forward) it / 3 else -it / 3 } +
+                            fadeIn(tween(200))) togetherWith
+                            (slideOutHorizontally(tween(240)) { if (forward) -it / 3 else it / 3 } +
+                                fadeOut(tween(160)))
+                    },
+                    label = "task_editor_steps",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) { step ->
+                    if (step == TaskEditorUiState.STEP_WHAT && !state.isEditMode) {
+                        WhatStepContent(
+                            state = state,
+                            activeColor = activeColor,
+                            onOpenIconPicker = { showIconSheet = true },
+                            onTitleChange = viewModel::updateTitle,
+                            onApplySuggestion = viewModel::applyQuickSuggestion,
+                            onContinue = viewModel::goToDetails
+                        )
+                    } else {
+                        DetailsStepContent(
+                            state = state,
+                            activeColor = activeColor,
+                            onOpenIconPicker = { showIconSheet = true },
+                            onOpenDatePicker = { showDateSheet = true },
+                            onOpenDurationPicker = { showDurationSheet = true },
+                            onOpenColorPicker = { showColorDialog = true },
+                            onOpenAddAlert = { showAddAlertSheet = true },
+                            viewModel = viewModel,
+                            onSave = {
+                                if (state.isEditMode && state.wasOriginallyRecurring) {
+                                    showRecurrenceEditScopeDialog = true
+                                } else {
+                                    viewModel.saveTask(onSaved = onDismiss)
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -497,7 +510,9 @@ private fun DetailsStepContent(
     onSave: () -> Unit
 ) {
     val colors = HabitTheme.colors
-    val quarterHourSlots = remember { TimeFormatting.buildQuarterHourSlots() }
+    val timeWheelSlots = remember(state.sessionId, state.initialStartMinute) {
+        TimeFormatting.buildSlotsIncluding(state.initialStartMinute)
+    }
     var subtaskInput by remember { mutableStateOf("") }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -614,17 +629,19 @@ private fun DetailsStepContent(
                             .clip(RoundedCornerShape(18.dp))
                             .background(colors.canvas)
                     ) {
-                        TimeWheelPicker(
-                            minutes = quarterHourSlots,
-                            selectedMinute = state.startMinute,
-                            onMinuteSelected = viewModel::updateStartMinute,
-                            pillColor = activeColor,
-                            itemHeight = 46.dp,
-                            visibleRowCount = 3,
-                            labelFormatter = { start ->
-                                TimeFormatting.formatTimeWindow(start, state.durationMinutes)
-                            }
-                        )
+                        key(state.sessionId) {
+                            TimeWheelPicker(
+                                minutes = timeWheelSlots,
+                                selectedMinute = state.startMinute,
+                                onMinuteSelected = viewModel::updateStartMinute,
+                                pillColor = activeColor,
+                                itemHeight = 46.dp,
+                                visibleRowCount = 3,
+                                labelFormatter = { start ->
+                                    TimeFormatting.formatTimeWindow(start, state.durationMinutes)
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -752,92 +769,128 @@ private fun DetailsStepContent(
                 }
             }
 
-            // How often?
-            FormSectionCard(title = "How often?") {
-                SegmentedPillRow(
-                    options = RecurrenceOptions,
-                    selected = state.recurrenceRule,
-                    activeColor = activeColor,
-                    onSelected = viewModel::updateRecurrenceRule
-                )
+            // How often? (hidden for Inbox tasks, which cannot recur)
+            if (state.scheduleMode != ScheduleMode.INBOX) {
+                FormSectionCard(title = "How often?") {
+                    SegmentedPillRow(
+                        options = RecurrenceOptions,
+                        selected = state.recurrenceRule,
+                        activeColor = activeColor,
+                        onSelected = viewModel::updateRecurrenceRule
+                    )
+                }
             }
 
-            // Needs alerts?
-            FormSectionCard(title = "Needs alerts?") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    state.alerts.forEach { alert ->
+            // Needs alerts? (hidden for Inbox; All-Day shows global alert note)
+            when (state.scheduleMode) {
+                ScheduleMode.TIMED -> {
+                    FormSectionCard(title = "Needs alerts?") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            state.alerts.forEach { alert ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(colors.canvas)
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (alert.useAlarmSound) {
+                                                Icons.Rounded.Alarm
+                                            } else {
+                                                Icons.Rounded.NotificationsActive
+                                            },
+                                            contentDescription = null,
+                                            tint = activeColor,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = AlertFormatting.formatLabel(
+                                                alert.triggerType,
+                                                alert.offsetMinutes
+                                            ),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.textPrimary
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Remove alert",
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier
+                                            .size(18.dp)
+                                            .clip(CircleShape)
+                                            .clickable { viewModel.removeAlert(alert) }
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                color = colors.subtlePill,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = onOpenAddAlert)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        tint = activeColor,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Add Alert",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = colors.textPrimary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ScheduleMode.ALL_DAY -> {
+                    Surface(
+                        color = colors.surfaceCard,
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(colors.canvas)
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (alert.useAlarmSound) {
-                                        Icons.Rounded.Alarm
-                                    } else {
-                                        Icons.Rounded.NotificationsActive
-                                    },
-                                    contentDescription = null,
-                                    tint = activeColor,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = AlertFormatting.formatLabel(
-                                        alert.triggerType,
-                                        alert.offsetMinutes
-                                    ),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.textPrimary
-                                )
-                            }
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Remove alert",
-                                tint = colors.textSecondary,
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .clip(CircleShape)
-                                    .clickable { viewModel.removeAlert(alert) }
-                            )
-                        }
-                    }
-
-                    Surface(
-                        color = colors.subtlePill,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable(onClick = onOpenAddAlert)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Add,
+                                imageVector = Icons.Rounded.NotificationsActive,
                                 contentDescription = null,
-                                tint = activeColor,
+                                tint = colors.textSecondary,
                                 modifier = Modifier.size(18.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Add Alert",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = colors.textPrimary
+                                text = "All-Day tasks use your global All-Day Alert time from Settings.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary
                             )
                         }
                     }
                 }
+
+                ScheduleMode.INBOX -> Unit
             }
 
             // Any details? (Subtasks + Notes)

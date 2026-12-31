@@ -8,6 +8,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.time.LocalDate
+import java.time.ZoneOffset
 
 class WidgetSnapshotBuilderTest {
 
@@ -181,5 +183,51 @@ class WidgetSnapshotBuilderTest {
         assertEquals("0:00–1:00", snapshot.nowTask!!.timeWindowLabel)
         assertEquals(0, snapshot.upNextTasks.size)
         assertEquals(60, snapshot.nextBoundaryMinuteOfDay)
+    }
+
+    @Test
+    fun nextBoundaryRefreshSchedulesNextDay0001WhenNoTasksRemainToday() {
+        val today = LocalDate.of(2026, 12, 19)
+        val zone = ZoneOffset.UTC
+
+        val expectedRolloverMillis = today.plusDays(1)
+            .atTime(0, 1)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+
+        // No remaining tasks today -> null boundary -> schedules tomorrow 00:01
+        assertEquals(
+            expectedRolloverMillis,
+            WidgetSnapshotBuilder.computeNextBoundaryRefreshMillis(
+                today = today,
+                nextBoundaryMinuteOfDay = null,
+                zoneId = zone
+            )
+        )
+
+        // Past-midnight boundary -> also rolls over to tomorrow 00:01
+        assertEquals(
+            expectedRolloverMillis,
+            WidgetSnapshotBuilder.computeNextBoundaryRefreshMillis(
+                today = today,
+                nextBoundaryMinuteOfDay = 1440,
+                zoneId = zone
+            )
+        )
+
+        // Same-day boundary (e.g., 16:30 = 990) -> schedules today 16:30
+        val expectedSameDayMillis = today.atTime(16, 30)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+        assertEquals(
+            expectedSameDayMillis,
+            WidgetSnapshotBuilder.computeNextBoundaryRefreshMillis(
+                today = today,
+                nextBoundaryMinuteOfDay = 990,
+                zoneId = zone
+            )
+        )
     }
 }

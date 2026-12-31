@@ -14,8 +14,10 @@ import com.habit.app.domain.AlertFormatting
 import com.habit.app.domain.DurationPresets
 import com.habit.app.domain.RecurrenceEditScope
 import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.domain.TaskValidator
 import com.habit.app.domain.TimeFormatting
 import com.habit.app.domain.TimelineBuilder
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,6 +55,8 @@ data class QuickSuggestion(
 )
 
 data class TaskEditorUiState(
+    val sessionId: Long = 0L,
+    val isInitialized: Boolean = false,
     val isEditMode: Boolean = false,
     val currentStep: Int = STEP_WHAT,
     val editingTaskId: Long = 0L,
@@ -67,6 +71,7 @@ data class TaskEditorUiState(
     val scheduleMode: ScheduleMode = ScheduleMode.TIMED,
     val date: LocalDate = LocalDate.now(),
     val startMinute: Int = 540,
+    val initialStartMinute: Int = 540,
     val durationMinutes: Int = 30,
     val recurrenceRule: String = "ONCE",
     val alerts: List<DraftAlert> = emptyList(),
@@ -103,6 +108,8 @@ class TaskEditorViewModel(
 
     private val _uiState = MutableStateFlow(TaskEditorUiState())
     val uiState: StateFlow<TaskEditorUiState> = _uiState.asStateFlow()
+    private var nextSessionId: Long = 0L
+    private var initializeJob: Job? = null
 
     private val baseTemplates = listOf(
         Triple("Study Session", "study", "#2E5278") to 60,
@@ -112,7 +119,19 @@ class TaskEditorViewModel(
     )
 
     fun initialize(request: TaskEditorLaunchRequest) {
-        viewModelScope.launch {
+        initializeJob?.cancel()
+        val activeSessionId = ++nextSessionId
+        _uiState.value = TaskEditorUiState(
+            sessionId = activeSessionId,
+            isInitialized = false,
+            isEditMode = request is TaskEditorLaunchRequest.Edit,
+            currentStep = if (request is TaskEditorLaunchRequest.Edit) {
+                TaskEditorUiState.STEP_DETAILS
+            } else {
+                TaskEditorUiState.STEP_WHAT
+            }
+        )
+        initializeJob = viewModelScope.launch {
             val prefs = userPreferencesRepository.preferencesFlow.first()
             val presets = prefs.durationPresets
 
@@ -127,16 +146,20 @@ class TaskEditorViewModel(
                         currentMinuteOfDay = currentMinute
                     )
                     val defaultDuration = request.prefillDurationMinutes?.coerceAtLeast(1) ?: 30
-                    val defaultStart = request.prefillStartMinute?.let {
-                        TimeFormatting.snapToNearest15Minutes(it)
-                    } ?: TimelineBuilder.findNextOpenSlot(
+                    val defaultStart = request.prefillStartMinute?.coerceIn(
+                        TaskValidator.MIN_START_MINUTE,
+                        TaskValidator.MAX_START_MINUTE
+                    ) ?: TimelineBuilder.findNextOpenSlot(
                         selectedDate = request.date,
                         tasks = dayTasks,
                         currentMinuteOfDay = currentMinute,
                         desiredDurationMinutes = defaultDuration
                     )
 
+                    if (activeSessionId != nextSessionId) return@launch
                     _uiState.value = TaskEditorUiState(
+                        sessionId = activeSessionId,
+                        isInitialized = true,
                         isEditMode = false,
                         currentStep = TaskEditorUiState.STEP_WHAT,
                         title = "",
@@ -145,6 +168,7 @@ class TaskEditorViewModel(
                         scheduleMode = request.defaultMode,
                         date = request.date,
                         startMinute = defaultStart,
+                        initialStartMinute = defaultStart,
                         durationMinutes = defaultDuration,
                         recurrenceRule = "ONCE",
                         alerts = AlertFormatting.buildDefaultAlerts(prefs).map {
@@ -170,7 +194,14 @@ class TaskEditorViewModel(
                         task.startMinuteOfDay == null -> ScheduleMode.ALL_DAY
                         else -> ScheduleMode.TIMED
                     }
+                    val exactStartMinute = task.startMinuteOfDay?.coerceIn(
+                        TaskValidator.MIN_START_MINUTE,
+                        TaskValidator.MAX_START_MINUTE
+                    ) ?: 540
+                    if (activeSessionId != nextSessionId) return@launch
                     _uiState.value = TaskEditorUiState(
+                        sessionId = activeSessionId,
+                        isInitialized = true,
                         isEditMode = true,
                         currentStep = TaskEditorUiState.STEP_DETAILS,
                         editingTaskId = task.id,
@@ -186,9 +217,8 @@ class TaskEditorViewModel(
                         colorHex = task.colorHex,
                         scheduleMode = mode,
                         date = task.dateEpochDay?.let { LocalDate.ofEpochDay(it) } ?: LocalDate.now(),
-                        startMinute = task.startMinuteOfDay?.let {
-                            TimeFormatting.snapToNearest15Minutes(it)
-                        } ?: 540,
+                        startMinute = exactStartMinute,
+                        initialStartMinute = exactStartMinute,
                         durationMinutes = task.durationMinutes.coerceAtLeast(1),
                         recurrenceRule = task.recurrenceRule,
                         alerts = existing.alerts.map {
@@ -271,7 +301,15 @@ class TaskEditorViewModel(
     }
 
     fun updateStartMinute(minute: Int) {
-        _uiState.update { it.copy(startMinute = minute.coerceIn(0, 1425), errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                startMinute = minute.coerceIn(
+                    TaskValidator.MIN_START_MINUTE,
+                    TaskValidator.MAX_START_MINUTE
+                ),
+                errorMessage = null
+            )
+        }
     }
 
     fun updateDurationMinutes(minutes: Int) {
@@ -412,13 +450,17 @@ class TaskEditorViewModel(
                         sortOrder = index
                     )
                 }
-                val alertEntities = state.alerts.map { alert ->
-                    TaskAlertEntity(
-                        taskId = 0L,
-                        triggerType = alert.triggerType,
-                        offsetMinutes = alert.offsetMinutes,
-                        useAlarmSound = alert.useAlarmSound
-                    )
+                val alertEntities = if (state.scheduleMode == ScheduleMode.TIMED) {
+                    state.alerts.map { alert ->
+                        TaskAlertEntity(
+                            taskId = 0L,
+                            triggerType = alert.triggerType,
+                            offsetMinutes = alert.offsetMinutes,
+                            useAlarmSound = alert.useAlarmSound
+                        )
+                    }
+                } else {
+                    emptyList()
                 }
 
                 taskRepository.saveTaskWithRecurrence(

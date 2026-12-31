@@ -42,6 +42,7 @@ import com.habit.app.domain.WidgetSnapshot
 import com.habit.app.domain.WidgetSnapshotBuilder
 import com.habit.app.domain.WidgetTaskEntry
 import com.habit.app.ui.theme.HabitPalette
+import com.habit.app.ui.theme.contrastingForeground
 import com.habit.app.ui.theme.parseHexColor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -89,7 +90,8 @@ class TodayTimelineWidget : GlanceAppWidget() {
             GlanceTheme {
                 TodayWidgetContent(
                     context = context,
-                    snapshot = snapshot
+                    snapshot = snapshot,
+                    accentColorHex = prefs.accentColorHex
                 )
             }
         }
@@ -158,28 +160,19 @@ object WidgetRefreshManager {
         val alarmManager = appContext.getSystemService(AlarmManager::class.java) ?: return
         val intent = Intent(appContext, WidgetBoundaryReceiver::class.java)
 
-        if (nextBoundaryMinuteOfDay == null) {
-            val existing = PendingIntent.getBroadcast(
-                appContext,
-                BOUNDARY_REQUEST_CODE,
-                intent,
-                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-            )
-            if (existing != null) {
-                alarmManager.cancel(existing)
-                existing.cancel()
-            }
-            return
-        }
-
         val zone = ZoneId.systemDefault()
-        val triggerDateTime = if (nextBoundaryMinuteOfDay >= 1440) {
-            today.plusDays(1).atStartOfDay()
-        } else {
-            today.atTime(nextBoundaryMinuteOfDay / 60, nextBoundaryMinuteOfDay % 60)
+        var triggerMillis = WidgetSnapshotBuilder.computeNextBoundaryRefreshMillis(
+            today = today,
+            nextBoundaryMinuteOfDay = nextBoundaryMinuteOfDay,
+            zoneId = zone
+        )
+        if (triggerMillis <= System.currentTimeMillis() + 1_000L) {
+            triggerMillis = WidgetSnapshotBuilder.computeNextBoundaryRefreshMillis(
+                today = today,
+                nextBoundaryMinuteOfDay = null,
+                zoneId = zone
+            )
         }
-        val triggerMillis = triggerDateTime.atZone(zone).toInstant().toEpochMilli()
-        if (triggerMillis <= System.currentTimeMillis() + 1_000L) return
 
         val pendingIntent = PendingIntent.getBroadcast(
             appContext,
@@ -200,7 +193,8 @@ object WidgetRefreshManager {
 @Composable
 private fun TodayWidgetContent(
     context: Context,
-    snapshot: WidgetSnapshot
+    snapshot: WidgetSnapshot,
+    accentColorHex: String
 ) {
     val cardBg = ColorProvider(
         day = HabitPalette.LightSurfaceCard,
@@ -218,21 +212,27 @@ private fun TodayWidgetContent(
         day = HabitPalette.LightTextSecondary,
         night = HabitPalette.DarkTextSecondary
     )
+    val resolvedAccent = parseHexColor(accentColorHex, HabitPalette.DefaultAccent)
     val accentBg = ColorProvider(
-        day = HabitPalette.DefaultAccent,
-        night = HabitPalette.DefaultAccent
+        day = resolvedAccent,
+        night = resolvedAccent
     )
+    val resolvedOnAccent = contrastingForeground(resolvedAccent)
     val onAccent = ColorProvider(
-        day = Color(0xFF15161A),
-        night = Color(0xFF15161A)
+        day = resolvedOnAccent,
+        night = resolvedOnAccent
     )
 
     val openTimelineIntent = Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP
         putExtra(TodayTimelineWidget.EXTRA_OPEN_TIMELINE, true)
     }
     val openQuickAddIntent = Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP
         putExtra(TodayTimelineWidget.EXTRA_OPEN_QUICK_ADD, true)
     }
 

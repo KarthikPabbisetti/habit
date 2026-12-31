@@ -41,6 +41,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -85,6 +87,7 @@ fun CustomisationSettingsScreen(
     preferences: UserPreferences,
     onUpdateThemeMode: (String) -> Unit,
     onUpdateAccentColor: (String) -> Unit,
+    onUpdateWidgetTodayOnly: (Boolean) -> Unit = {},
     onOpenWakeUpPicker: () -> Unit,
     onOpenSleepPicker: () -> Unit,
     onBack: () -> Unit
@@ -271,6 +274,42 @@ fun CustomisationSettingsScreen(
                         title = "Sleep Time",
                         subtitle = "Wind Down · ${TimeFormatting.formatMinuteOfDay(preferences.sleepMinuteOfDay)}",
                         onClick = onOpenSleepPicker
+                    )
+                }
+            }
+
+            // Home-Screen Widget
+            Surface(
+                color = colors.surfaceCard,
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Widget: Show today's tasks only",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = "Keep the home-screen widget focused strictly on today",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                    Switch(
+                        checked = preferences.widgetTodayOnly,
+                        onCheckedChange = onUpdateWidgetTodayOnly,
+                        colors = SwitchDefaults.colors(
+                            checkedTrackColor = colors.accent,
+                            checkedThumbColor = colors.onAccent
+                        )
                     )
                 }
             }

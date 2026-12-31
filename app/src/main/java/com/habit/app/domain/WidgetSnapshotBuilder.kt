@@ -1,6 +1,8 @@
 package com.habit.app.domain
 
 import com.habit.app.data.db.TaskWithDetails
+import java.time.LocalDate
+import java.time.ZoneId
 
 data class WidgetTaskEntry(
     val taskId: Long,
@@ -149,6 +151,27 @@ object WidgetSnapshotBuilder {
             emptyState = emptyState,
             nextBoundaryMinuteOfDay = nextBoundaryMinute
         )
+    }
+
+    /**
+     * Computes the next widget boundary refresh wall-clock instant in [zoneId].
+     * When [nextBoundaryMinuteOfDay] is `null` (e.g., all tasks done for today) or past midnight,
+     * returns next day at `00:01` so the widget rolls over automatically instead of staying stuck.
+     */
+    fun computeNextBoundaryRefreshMillis(
+        today: LocalDate,
+        nextBoundaryMinuteOfDay: Int?,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): Long {
+        val triggerDateTime = when {
+            nextBoundaryMinuteOfDay == null || nextBoundaryMinuteOfDay >= TimeFormatting.MINUTES_PER_DAY ->
+                today.plusDays(1).atTime(0, 1)
+            else -> {
+                val clamped = nextBoundaryMinuteOfDay.coerceIn(0, TimeFormatting.MINUTES_PER_DAY - 1)
+                today.atTime(clamped / 60, clamped % 60)
+            }
+        }
+        return triggerDateTime.atZone(zoneId).toInstant().toEpochMilli()
     }
 
     private fun ProjectedTimedTask.toEntry(): WidgetTaskEntry {

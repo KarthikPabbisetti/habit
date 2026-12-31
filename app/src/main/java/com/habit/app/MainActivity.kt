@@ -44,6 +44,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -221,6 +222,7 @@ fun HabitMainShell(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
     val colors = HabitTheme.colors
+    val context = LocalContext.current
 
     val timelineViewModel: TimelineViewModel = viewModel(
         factory = TimelineViewModel.Factory(taskRepository = taskRepository)
@@ -415,7 +417,8 @@ fun HabitMainShell(
                     },
                     onTaskClick = { details ->
                         actionTaskId = details.task.id
-                    }
+                    },
+                    defaultAccentColorHex = preferences.accentColorHex
                 )
             }
             composable(HabitTab.TIMELINE.route) {
@@ -496,6 +499,12 @@ fun HabitMainShell(
                     onUpdateAlarmSnoozeMinutes = { minutes ->
                         coroutineScope.launch {
                             userPreferencesRepository.setAlarmSnoozeMinutes(minutes)
+                        }
+                    },
+                    onUpdateWidgetTodayOnly = { enabled ->
+                        coroutineScope.launch {
+                            userPreferencesRepository.setWidgetTodayOnly(enabled)
+                            WidgetRefreshManager.requestCoalescedRefresh(context.applicationContext)
                         }
                     },
                     onResetDurationPresets = {

@@ -85,6 +85,7 @@ fun SettingsScreen(
     onUpdateAllDayAlertEnabled: (Boolean) -> Unit = {},
     onUpdateAllDayAlertMinute: (Int) -> Unit = {},
     onUpdateAlarmSnoozeMinutes: (Int) -> Unit = {},
+    onUpdateWidgetTodayOnly: (Boolean) -> Unit = {},
     onResetDurationPresets: () -> Unit = {},
     onExportBackupJson: suspend () -> String = { "" },
     onImportBackup: suspend (HabitBackupData) -> Unit = {},
@@ -142,6 +143,7 @@ fun SettingsScreen(
                 preferences = preferences,
                 onUpdateThemeMode = onUpdateThemeMode,
                 onUpdateAccentColor = onUpdateAccentColor,
+                onUpdateWidgetTodayOnly = onUpdateWidgetTodayOnly,
                 onOpenWakeUpPicker = { activeAnchorPicker = AnchorPickerType.WAKE_UP },
                 onOpenSleepPicker = { activeAnchorPicker = AnchorPickerType.SLEEP },
                 onBack = { subRoute = SettingsSubRoute.ROOT }
@@ -319,6 +321,7 @@ private fun AnchorTimePickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(horizontal = 20.dp)

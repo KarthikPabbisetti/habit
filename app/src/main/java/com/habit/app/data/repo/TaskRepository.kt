@@ -11,6 +11,7 @@ import com.habit.app.data.db.TaskDateColorDot
 import com.habit.app.data.db.TaskEntity
 import com.habit.app.data.db.TaskWithDetails
 import com.habit.app.data.prefs.UserPreferencesRepository
+import com.habit.app.domain.AlertFormatting
 import com.habit.app.domain.RecurrenceEditScope
 import com.habit.app.domain.RecurrenceEngine
 import com.habit.app.domain.ShiftSnapshotEntry
@@ -19,6 +20,7 @@ import com.habit.app.domain.SystemAnchorFactory
 import com.habit.app.domain.TaskScheduleMode
 import com.habit.app.domain.TaskValidator
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
@@ -160,19 +162,47 @@ class TaskRepository(
     /**
      * Moves an Inbox (or existing) task onto a specific [dateEpochDay].
      * Pass `startMinuteOfDay = null` to schedule it as an All-Day task.
+     * When scheduling an Inbox task onto a timed slot with no existing alerts, attaches
+     * the user's enabled Default Alerts from [UserPreferencesRepository].
      */
     suspend fun scheduleTask(
         taskId: Long,
         dateEpochDay: Long,
         startMinuteOfDay: Int?
     ): Boolean {
-        val mode = if (startMinuteOfDay == null) TaskScheduleMode.ALL_DAY else TaskScheduleMode.TIMED
-        return convertTaskMode(
-            taskId = taskId,
+        val existing = taskDao.getTaskWithDetails(taskId) ?: return false
+        val wasInbox = existing.task.dateEpochDay == null
+        val isTimed = startMinuteOfDay != null
+        val mode = if (isTimed) TaskScheduleMode.TIMED else TaskScheduleMode.ALL_DAY
+        val converted = TaskValidator.normalizeForMode(
+            task = existing.task,
             mode = mode,
             dateEpochDay = dateEpochDay,
             startMinuteOfDay = startMinuteOfDay
         )
+        ensureNoDuplicateSeriesOccurrence(converted)
+
+        val defaultAlerts = if (wasInbox && isTimed && existing.alerts.isEmpty()) {
+            val prefs = userPreferencesRepository?.preferencesFlow?.first()
+            if (prefs != null && prefs.defaultAlertsEnabled) {
+                AlertFormatting.buildDefaultAlerts(prefs).map { alert ->
+                    alert.copy(id = 0L, taskId = taskId)
+                }
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        runInTransaction {
+            taskDao.updateTask(converted)
+            if (defaultAlerts.isNotEmpty()) {
+                taskDao.insertAlerts(defaultAlerts)
+            }
+        }
+        notifyScheduleChanged()
+        return true
     }
 
     /**

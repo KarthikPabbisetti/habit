@@ -108,7 +108,12 @@ class InboxViewModel(
 
     fun updateScheduleStartMinute(minute: Int) {
         val current = _scheduleSheetState.value ?: return
-        _scheduleSheetState.value = current.copy(startMinute = minute.coerceIn(0, 1425))
+        _scheduleSheetState.value = current.copy(
+            startMinute = minute.coerceIn(
+                TaskValidator.MIN_START_MINUTE,
+                TaskValidator.MAX_START_MINUTE
+            )
+        )
     }
 
     fun updateScheduleAllDay(isAllDay: Boolean) {

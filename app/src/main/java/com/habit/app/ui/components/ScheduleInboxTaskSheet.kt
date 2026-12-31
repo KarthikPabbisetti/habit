@@ -15,8 +15,10 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material3.Button
@@ -61,7 +63,9 @@ fun ScheduleInboxTaskSheet(
     val colors = HabitTheme.colors
     val task = state.details.task
     val taskColor = parseHexColor(task.colorHex, colors.accent)
-    val quarterHourSlots = remember { TimeFormatting.buildQuarterHourSlots() }
+    val timeWheelSlots = remember(state.selectedDate) {
+        TimeFormatting.buildSlotsIncluding(state.startMinute)
+    }
     var showDateSheet by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
@@ -75,6 +79,7 @@ fun ScheduleInboxTaskSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(horizontal = 20.dp)
@@ -208,7 +213,7 @@ fun ScheduleInboxTaskSheet(
                 ) {
                     key(state.selectedDate) {
                         TimeWheelPicker(
-                            minutes = quarterHourSlots,
+                            minutes = timeWheelSlots,
                             selectedMinute = state.startMinute,
                             onMinuteSelected = onStartMinuteSelected,
                             pillColor = taskColor,

@@ -295,13 +295,13 @@ object TimelineBuilder {
             today = today
         )
         if (items.isEmpty()) {
-            return earliestAllowed
+            return earliestAllowed.coerceIn(0, 1425)
         }
 
         val taskItems = items.filterIsInstance<TimelineItem.TaskItem>()
         val firstStart = taskItems.firstOrNull()?.startMinute ?: earliestAllowed
         if (earliestAllowed + safeDuration <= firstStart) {
-            return earliestAllowed
+            return earliestAllowed.coerceIn(0, 1425)
         }
 
         for (gap in items.filterIsInstance<TimelineItem.FreeGapItem>()) {
@@ -311,14 +311,16 @@ object TimelineBuilder {
                 gap.startMinute
             }
             if (gap.endMinute - candidateStart >= safeDuration) {
+                val upperBound = (gap.endMinute - safeDuration).coerceAtLeast(gap.startMinute)
                 return TimeFormatting.snapToNearest15Minutes(candidateStart)
-                    .coerceIn(gap.startMinute, (gap.endMinute - safeDuration).coerceAtLeast(gap.startMinute))
+                    .coerceIn(gap.startMinute, upperBound)
+                    .coerceIn(TaskValidator.MIN_START_MINUTE, TaskValidator.MAX_START_MINUTE)
             }
         }
 
         val maxEnd = taskItems.maxOfOrNull { it.endMinute } ?: earliestAllowed
         return TimeFormatting.snapToNearest15Minutes(
             if (isToday) maxOf(maxEnd, currentMinuteOfDay) else maxEnd
-        )
+        ).coerceIn(0, 1425)
     }
 }
