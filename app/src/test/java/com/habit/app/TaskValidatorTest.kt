@@ -8,6 +8,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.LocalDate
 
 class TaskValidatorTest {
 
@@ -214,5 +215,57 @@ class TaskValidatorTest {
         assertEquals(20443L, backToTimed.dateEpochDay)
         assertEquals(480, backToTimed.startMinuteOfDay)
         assertTrue(RecurrenceEngine.isRecurring(backToTimed.recurrenceRule))
+    }
+
+    @Test
+    fun acceptsMinAndMaxSupportedEpochDayBounds() {
+        assertEquals(LocalDate.of(1970, 1, 1), LocalDate.ofEpochDay(TaskValidator.MIN_EPOCH_DAY))
+        assertEquals(LocalDate.of(2999, 12, 31), LocalDate.ofEpochDay(TaskValidator.MAX_EPOCH_DAY))
+
+        val minTask = TaskValidator.validateAndNormalize(
+            TaskEntity(
+                title = "Min Date",
+                dateEpochDay = TaskValidator.MIN_EPOCH_DAY,
+                startMinuteOfDay = 480,
+                createdAtMillis = 1L
+            )
+        )
+        val maxTask = TaskValidator.validateAndNormalize(
+            TaskEntity(
+                title = "Max Date",
+                dateEpochDay = TaskValidator.MAX_EPOCH_DAY,
+                startMinuteOfDay = 480,
+                createdAtMillis = 2L
+            )
+        )
+        assertEquals(TaskValidator.MIN_EPOCH_DAY, minTask.dateEpochDay)
+        assertEquals(TaskValidator.MAX_EPOCH_DAY, maxTask.dateEpochDay)
+    }
+
+    @Test
+    fun rejectsOutOfRangeDateEpochDays() {
+        val invalidEpochDays = listOf(
+            Long.MIN_VALUE,
+            TaskValidator.MIN_EPOCH_DAY - 1L,
+            TaskValidator.MAX_EPOCH_DAY + 1L,
+            400_000_000_000L,
+            LocalDate.MAX.toEpochDay()
+        )
+        for (badDay in invalidEpochDays) {
+            val result = runCatching {
+                TaskValidator.validateAndNormalize(
+                    TaskEntity(
+                        title = "Bad Date",
+                        dateEpochDay = badDay,
+                        startMinuteOfDay = 540,
+                        createdAtMillis = 1L
+                    )
+                )
+            }
+            assertTrue(
+                "Expected IllegalArgumentException for dateEpochDay=$badDay",
+                result.exceptionOrNull() is IllegalArgumentException
+            )
+        }
     }
 }
