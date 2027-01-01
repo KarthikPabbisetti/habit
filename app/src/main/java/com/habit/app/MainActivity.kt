@@ -164,7 +164,7 @@ class MainActivity : ComponentActivity() {
                             taskRepository = container.taskRepository,
                             userPreferencesRepository = container.userPreferencesRepository,
                             deviceCalendarRepository = container.deviceCalendarRepository,
-                            onRequestAlarmSync = { container.requestAlarmSync() },
+                            onRequestAlarmSync = { container.requestAlarmSync(materializeRecurring = true) },
                             onCancelStaleAlarms = { codes ->
                                 container.alarmScheduler.cancelAlarms(codes)
                             },

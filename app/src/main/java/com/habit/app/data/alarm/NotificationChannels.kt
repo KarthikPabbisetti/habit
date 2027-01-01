@@ -17,13 +17,21 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.habit.app.MainActivity
 import com.habit.app.domain.AlertTriggerCalculator
+import java.util.concurrent.atomic.AtomicBoolean
 
 object NotificationChannels {
     const val CHANNEL_TASK_REMINDERS = "task_reminders"
     const val CHANNEL_TASK_ALARMS = "task_alarms"
     const val REMINDER_GROUP_KEY = "com.habit.app.REMINDERS"
 
+    private val channelsCreated = AtomicBoolean(false)
+
+    internal fun resetCreatedFlagForTesting() {
+        channelsCreated.set(false)
+    }
+
     fun ensureCreated(context: Context) {
+        if (channelsCreated.get()) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
 
         val reminderChannel = NotificationChannel(
@@ -60,6 +68,7 @@ object NotificationChannels {
 
         manager.createNotificationChannel(reminderChannel)
         manager.createNotificationChannel(alarmChannel)
+        channelsCreated.set(true)
     }
 
     fun hasNotificationPermission(context: Context): Boolean {

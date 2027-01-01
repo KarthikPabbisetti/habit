@@ -138,11 +138,23 @@ class UserPreferencesRepository(
 
     suspend fun recordSeriesHighWaterEpochDay(seriesId: String, epochDay: Long) {
         if (seriesId.isBlank()) return
+        recordSeriesHighWaterEpochDays(mapOf(seriesId to epochDay))
+    }
+
+    suspend fun recordSeriesHighWaterEpochDays(updates: Map<String, Long>) {
+        val validUpdates = updates.filterKeys { it.isNotBlank() }
+        if (validUpdates.isEmpty()) return
         dataStore.edit { prefs ->
             val current = decodeSeriesHighWaterMap(prefs[Keys.SERIES_HIGH_WATER_MAP]).toMutableMap()
-            val existing = current[seriesId]
-            if (existing == null || epochDay > existing) {
-                current[seriesId] = epochDay
+            var changed = false
+            validUpdates.forEach { (seriesId, epochDay) ->
+                val existing = current[seriesId]
+                if (existing == null || epochDay > existing) {
+                    current[seriesId] = epochDay
+                    changed = true
+                }
+            }
+            if (changed) {
                 prefs[Keys.SERIES_HIGH_WATER_MAP] = encodeSeriesHighWaterMap(current)
             }
         }

@@ -126,4 +126,42 @@ class UserPreferencesRepositoryTest {
         repo.clearSnoozeAlarmSoundMap()
         assertTrue(repo.getSnoozeAlarmSoundMap().isEmpty())
     }
+
+    @Test
+    fun recordSeriesHighWaterEpochDaysBatchesMonotonicUpdatesWithoutRegressing() = runTest {
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { tempFolder.newFile("prefs_batch_hw.preferences_pb") }
+        )
+        val repo = UserPreferencesRepository(dataStore)
+
+        repo.recordSeriesHighWaterEpochDays(
+            mapOf(
+                "series-a" to 20_500L,
+                "series-b" to 20_510L,
+                "   " to 99_999L
+            )
+        )
+        assertEquals(
+            mapOf("series-a" to 20_500L, "series-b" to 20_510L),
+            repo.getSeriesHighWaterEpochDays()
+        )
+
+        // Attempt to regress series-a, keep series-b unchanged, and advance series-c
+        repo.recordSeriesHighWaterEpochDays(
+            mapOf(
+                "series-a" to 20_400L,
+                "series-b" to 20_510L,
+                "series-c" to 20_525L
+            )
+        )
+        assertEquals(
+            mapOf(
+                "series-a" to 20_500L,
+                "series-b" to 20_510L,
+                "series-c" to 20_525L
+            ),
+            repo.getSeriesHighWaterEpochDays()
+        )
+    }
 }

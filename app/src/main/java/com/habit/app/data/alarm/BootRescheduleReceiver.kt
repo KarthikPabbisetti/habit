@@ -44,7 +44,10 @@ class BootRescheduleReceiver : BroadcastReceiver() {
                 } catch (e: Exception) {
                     Log.e(TAG, "Recurring task materialization failed during boot reschedule", e)
                 }
-                container.alarmScheduler.syncAlarms(today = today)
+                container.alarmScheduler.syncAlarms(
+                    today = today,
+                    forceReschedule = true
+                )
                 TaskAlarmScheduler.scheduleMidnightMaintenance(context)
                 WidgetRefreshManager.refreshNow(context)
             } catch (e: CancellationException) {

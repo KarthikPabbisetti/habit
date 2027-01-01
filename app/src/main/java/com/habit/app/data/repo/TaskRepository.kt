@@ -32,7 +32,8 @@ class TaskRepository(
     private val onScheduleChanged: (() -> Unit)? = null,
     private val onCancelAlarmRequestCodes: ((List<Int>) -> Unit)? = null,
     private val database: AppDatabase? = null,
-    private val userPreferencesRepository: UserPreferencesRepository? = null
+    private val userPreferencesRepository: UserPreferencesRepository? = null,
+    private val onScheduleChangedWithRecurrence: ((Boolean) -> Unit)? = null
 ) {
     private val materializeMutex = Mutex()
 
@@ -41,7 +42,8 @@ class TaskRepository(
         return if (db != null) db.withTransaction(block) else block()
     }
 
-    private fun notifyScheduleChanged() {
+    private fun notifyScheduleChanged(needsRecurrenceMaterialization: Boolean = false) {
+        onScheduleChangedWithRecurrence?.invoke(needsRecurrenceMaterialization)
         onScheduleChanged?.invoke()
     }
 
@@ -143,16 +145,24 @@ class TaskRepository(
         if (validatedTask.id != 0L && validatedTask.dateEpochDay == null) {
             cancelAndDeleteAlertLogsForTask(savedId)
         }
-        notifyScheduleChanged()
+        notifyScheduleChanged(
+            needsRecurrenceMaterialization = RecurrenceEngine.isRecurring(validatedTask.recurrenceRule)
+        )
         return savedId
     }
 
-    suspend fun setTaskCompleted(taskId: Long, isCompleted: Boolean) {
+    suspend fun setTaskCompleted(
+        taskId: Long,
+        isCompleted: Boolean,
+        notifyScheduleChanged: Boolean = true
+    ) {
         taskDao.setTaskCompleted(taskId, isCompleted)
         if (isCompleted) {
             cancelAndDeleteAlertLogsForTask(taskId)
         }
-        notifyScheduleChanged()
+        if (notifyScheduleChanged) {
+            notifyScheduleChanged(needsRecurrenceMaterialization = false)
+        }
     }
 
     suspend fun setSubtaskCompleted(subtaskId: Long, isCompleted: Boolean) {
@@ -201,7 +211,9 @@ class TaskRepository(
                 taskDao.insertAlerts(defaultAlerts)
             }
         }
-        notifyScheduleChanged()
+        notifyScheduleChanged(
+            needsRecurrenceMaterialization = RecurrenceEngine.isRecurring(converted.recurrenceRule)
+        )
         return true
     }
 
@@ -255,7 +267,9 @@ class TaskRepository(
                 cleanupHighWaterIfSeriesInactive(origSeriesId)
             }
         }
-        notifyScheduleChanged()
+        notifyScheduleChanged(
+            needsRecurrenceMaterialization = RecurrenceEngine.isRecurring(converted.recurrenceRule)
+        )
         return true
     }
 
@@ -365,7 +379,9 @@ class TaskRepository(
             }
             insertedId
         }
-        notifyScheduleChanged()
+        notifyScheduleChanged(
+            needsRecurrenceMaterialization = RecurrenceEngine.isRecurring(validatedTask.recurrenceRule)
+        )
         return restoredId
     }
 
@@ -453,7 +469,11 @@ class TaskRepository(
         if (original == null) {
             ensureNoDuplicateSeriesOccurrence(validatedTask)
             return taskDao.upsertTaskWithDetails(validatedTask, subtasks, alerts)
-                .also { notifyScheduleChanged() }
+                .also {
+                    notifyScheduleChanged(
+                        needsRecurrenceMaterialization = RecurrenceEngine.isRecurring(validatedTask.recurrenceRule)
+                    )
+                }
         }
 
         val origSeriesId = original.task.recurrenceSeriesId
@@ -509,7 +529,7 @@ class TaskRepository(
             )
             ensureNoDuplicateSeriesOccurrence(updatedTask)
             return taskDao.upsertTaskWithDetails(updatedTask, subtasks, alerts)
-                .also { notifyScheduleChanged() }
+                .also { notifyScheduleChanged(needsRecurrenceMaterialization = nowRecurring) }
         }
 
         // Scope == THIS_AND_FUTURE
@@ -616,32 +636,37 @@ class TaskRepository(
     /**
      * Ensures every active recurring series is materialized through at least [rangeEnd]
      * without ever creating duplicate `(recurrenceSeriesId, dateEpochDay)` rows.
+     *
+     * Executes in a single batched pass within Room Schema v1:
+     * 1. One query loads all recurring series rows (both active and stopped `ONCE` rows).
+     * 2. One DataStore read loads all series high-water marks.
+     * 3. In-memory grouping, projection, validation, and deduplication compute missing rows.
+     * 4. At most one batched query loads template subtasks/alerts for series with new rows.
+     * 5. One Room transaction bulk-inserts all new tasks, subtasks, and alerts.
+     * 6. At most one DataStore write persists increased high-water marks after commit.
      */
     suspend fun materializeRecurringThrough(
         rangeEnd: LocalDate,
         today: LocalDate = LocalDate.now(),
         nowMillis: Long = System.currentTimeMillis()
     ): Int = materializeMutex.withLock {
-        val activeRows = taskDao.getAllActiveRecurringTasks()
-        val grouped = activeRows.groupBy { it.recurrenceSeriesId }
-        var createdCount = 0
+        val allSeriesRows = taskDao.getAllRecurringSeriesRows()
+        if (allSeriesRows.isEmpty()) return@withLock 0
 
-        for ((seriesId, _) in grouped) {
-            if (seriesId == null) continue
-            try {
-                createdCount += materializeSeriesInternal(
-                    seriesId = seriesId,
-                    rangeStart = today,
-                    rangeEnd = rangeEnd,
-                    nowMillis = nowMillis
-                )
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Skip malformed series rows so a single corrupted series cannot block or crash sync.
-            }
+        val storedHighWaterMap = userPreferencesRepository?.getSeriesHighWaterEpochDays().orEmpty()
+        val rowsBySeries = linkedMapOf<String, MutableList<TaskEntity>>()
+        allSeriesRows.forEach { row ->
+            val seriesId = row.recurrenceSeriesId ?: return@forEach
+            rowsBySeries.getOrPut(seriesId) { mutableListOf() }.add(row)
         }
-        createdCount
+        materializeSeriesBatchInternal(
+            rowsBySeries = rowsBySeries,
+            storedHighWaterMap = storedHighWaterMap,
+            rangeStart = today,
+            rangeEnd = rangeEnd,
+            nowMillis = nowMillis,
+            skipMalformedSeries = true
+        )
     }
 
     suspend fun materializeSeriesThrough(
@@ -650,88 +675,176 @@ class TaskRepository(
         rangeEnd: LocalDate,
         nowMillis: Long = System.currentTimeMillis()
     ): Int = materializeMutex.withLock {
-        materializeSeriesInternal(
-            seriesId = seriesId,
+        val existingSeriesRows = taskDao.getRecurringSeriesRows(seriesId)
+        if (existingSeriesRows.isEmpty()) return@withLock 0
+        val storedHighWater = userPreferencesRepository?.getSeriesHighWaterEpochDay(seriesId)
+        val highWaterMap = if (storedHighWater != null) mapOf(seriesId to storedHighWater) else emptyMap()
+        materializeSeriesBatchInternal(
+            rowsBySeries = mapOf(seriesId to existingSeriesRows),
+            storedHighWaterMap = highWaterMap,
             rangeStart = rangeStart,
             rangeEnd = rangeEnd,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            skipMalformedSeries = false
         )
     }
 
-    private suspend fun materializeSeriesInternal(
-        seriesId: String,
+    private data class PendingSeriesMaterialization(
+        val seriesId: String,
+        val templateTaskId: Long,
+        val instances: List<TaskEntity>
+    )
+
+    private suspend fun materializeSeriesBatchInternal(
+        rowsBySeries: Map<String, List<TaskEntity>>,
+        storedHighWaterMap: Map<String, Long>,
         rangeStart: LocalDate,
         rangeEnd: LocalDate,
-        nowMillis: Long
+        nowMillis: Long,
+        skipMalformedSeries: Boolean = false
     ): Int {
-        val existingSeriesRows = taskDao.getRecurringSeriesRows(seriesId)
-        val activeRows = existingSeriesRows.filter { RecurrenceEngine.isRecurring(it.recurrenceRule) }
-        if (activeRows.isEmpty()) return 0
+        val pendingBySeries = mutableListOf<PendingSeriesMaterialization>()
+        val highWaterUpdates = linkedMapOf<String, Long>()
 
-        val existingKeys = existingSeriesRows
-            .mapNotNull { row ->
-                val day = row.dateEpochDay
-                if (day != null) seriesId to day else null
+        for ((seriesId, existingSeriesRows) in rowsBySeries) {
+            try {
+                val activeRows = existingSeriesRows
+                    .filter {
+                        val epochDay = it.dateEpochDay
+                        epochDay != null &&
+                            TaskValidator.isValidEpochDay(epochDay) &&
+                            RecurrenceEngine.isRecurring(it.recurrenceRule)
+                    }
+                    .sortedBy { it.dateEpochDay }
+                if (activeRows.isEmpty()) continue
+
+                val existingKeys = existingSeriesRows
+                    .mapNotNull { row ->
+                        val day = row.dateEpochDay
+                        if (day != null) seriesId to day else null
+                    }
+                    .toMutableSet()
+
+                val storedHighWater = storedHighWaterMap[seriesId]
+                val maxExistingEpochDay = activeRows.mapNotNull { it.dateEpochDay }.maxOrNull()
+
+                val missingInstances = RecurrenceEngine.buildMissingInstances(
+                    existingSeriesRows = activeRows,
+                    rangeStart = rangeStart,
+                    rangeEnd = rangeEnd,
+                    existingKeys = existingKeys,
+                    nowMillis = nowMillis,
+                    allowBackfill = false,
+                    storedHighWaterEpochDay = storedHighWater
+                )
+                if (missingInstances.isEmpty()) {
+                    if (maxExistingEpochDay != null && (storedHighWater == null || maxExistingEpochDay > storedHighWater)) {
+                        highWaterUpdates[seriesId] = maxExistingEpochDay
+                    }
+                    continue
+                }
+
+                val acceptedInstances = mutableListOf<TaskEntity>()
+                var highestMaterializedEpochDay = maxExistingEpochDay
+                missingInstances.forEach { instance ->
+                    val validated = TaskValidator.validateAndNormalize(instance)
+                    val key = validated.recurrenceSeriesId?.let { sid ->
+                        validated.dateEpochDay?.let { day -> sid to day }
+                    }
+                    if (key != null && !existingKeys.add(key)) {
+                        return@forEach
+                    }
+                    acceptedInstances.add(validated)
+                    val insertedDay = validated.dateEpochDay
+                    if (insertedDay != null && (highestMaterializedEpochDay == null || insertedDay > highestMaterializedEpochDay!!)) {
+                        highestMaterializedEpochDay = insertedDay
+                    }
+                }
+
+                if (acceptedInstances.isNotEmpty()) {
+                    pendingBySeries.add(
+                        PendingSeriesMaterialization(
+                            seriesId = seriesId,
+                            templateTaskId = activeRows.last().id,
+                            instances = acceptedInstances
+                        )
+                    )
+                }
+                val finalHighWater = highestMaterializedEpochDay
+                if (finalHighWater != null && (storedHighWater == null || finalHighWater > storedHighWater)) {
+                    highWaterUpdates[seriesId] = finalHighWater
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!skipMalformedSeries) throw e
+                // Skip malformed series rows so a single corrupted series cannot block or crash sync.
             }
-            .toSet()
-
-        val storedHighWater = userPreferencesRepository?.getSeriesHighWaterEpochDay(seriesId)
-        val maxExistingEpochDay = activeRows.mapNotNull { it.dateEpochDay }.maxOrNull()
-
-        val missingInstances = RecurrenceEngine.buildMissingInstances(
-            existingSeriesRows = activeRows,
-            rangeStart = rangeStart,
-            rangeEnd = rangeEnd,
-            existingKeys = existingKeys,
-            nowMillis = nowMillis,
-            allowBackfill = false,
-            storedHighWaterEpochDay = storedHighWater
-        )
-        if (missingInstances.isEmpty()) {
-            if (maxExistingEpochDay != null && (storedHighWater == null || maxExistingEpochDay > storedHighWater)) {
-                recordSeriesHighWater(seriesId, maxExistingEpochDay)
-            }
-            return 0
         }
-
-        val templateDetails = taskDao.getTaskWithDetails(activeRows.last().id)
-        val templateSubtasks = templateDetails?.subtasks
-            ?.sortedBy { it.sortOrder }
-            ?.mapIndexed { idx, sub -> sub.copy(id = 0L, taskId = 0L, isCompleted = false, sortOrder = idx) }
-            .orEmpty()
-        val templateAlerts = templateDetails?.alerts
-            ?.map { it.copy(id = 0L, taskId = 0L) }
-            .orEmpty()
 
         var insertedCount = 0
-        var highestMaterializedEpochDay = maxExistingEpochDay
-        missingInstances.forEach { instance ->
-            val validated = TaskValidator.validateAndNormalize(instance)
-            val key = validated.recurrenceSeriesId?.let { sid ->
-                validated.dateEpochDay?.let { day -> sid to day }
+        if (pendingBySeries.isNotEmpty()) {
+            val templateIds = pendingBySeries.map { it.templateTaskId }.distinct()
+            val templateDetailsById = templateIds
+                .chunked(TEMPLATE_BATCH_CHUNK_SIZE)
+                .flatMap { chunk -> taskDao.getTasksWithDetailsByIds(chunk) }
+                .associateBy { it.task.id }
+
+            val tasksToInsert = mutableListOf<TaskEntity>()
+            val templateSubtasksPerTask = mutableListOf<List<SubtaskEntity>>()
+            val templateAlertsPerTask = mutableListOf<List<TaskAlertEntity>>()
+
+            pendingBySeries.forEach { pending ->
+                val templateDetails = templateDetailsById[pending.templateTaskId]
+                val templateSubtasks = templateDetails?.subtasks
+                    ?.sortedBy { it.sortOrder }
+                    ?.mapIndexed { idx, sub ->
+                        sub.copy(id = 0L, taskId = 0L, isCompleted = false, sortOrder = idx)
+                    }
+                    .orEmpty()
+                val templateAlerts = templateDetails?.alerts
+                    ?.map { it.copy(id = 0L, taskId = 0L) }
+                    .orEmpty()
+
+                pending.instances.forEach { instance ->
+                    tasksToInsert.add(instance)
+                    templateSubtasksPerTask.add(templateSubtasks)
+                    templateAlertsPerTask.add(templateAlerts)
+                }
             }
-            if (key != null && key in existingKeys) return@forEach
-            ensureNoDuplicateSeriesOccurrence(validated)
-            if (templateSubtasks.isEmpty() && templateAlerts.isEmpty()) {
-                taskDao.insertTask(validated)
-            } else {
-                taskDao.upsertTaskWithDetails(
-                    task = validated,
-                    subtasks = templateSubtasks,
-                    alerts = templateAlerts
-                )
+
+            runInTransaction {
+                val insertedIds = taskDao.insertTasks(tasksToInsert)
+                val subtasksToInsert = mutableListOf<SubtaskEntity>()
+                val alertsToInsert = mutableListOf<TaskAlertEntity>()
+
+                insertedIds.forEachIndexed { index, insertedTaskId ->
+                    templateSubtasksPerTask[index].forEach { sub ->
+                        subtasksToInsert.add(sub.copy(id = 0L, taskId = insertedTaskId))
+                    }
+                    templateAlertsPerTask[index].forEach { alert ->
+                        alertsToInsert.add(alert.copy(id = 0L, taskId = insertedTaskId))
+                    }
+                }
+
+                if (subtasksToInsert.isNotEmpty()) {
+                    taskDao.insertSubtasks(subtasksToInsert)
+                }
+                if (alertsToInsert.isNotEmpty()) {
+                    taskDao.insertAlerts(alertsToInsert)
+                }
             }
-            val insertedDay = validated.dateEpochDay
-            if (insertedDay != null && (highestMaterializedEpochDay == null || insertedDay > highestMaterializedEpochDay!!)) {
-                highestMaterializedEpochDay = insertedDay
-            }
-            insertedCount++
+            insertedCount = tasksToInsert.size
         }
-        val finalHighWater = highestMaterializedEpochDay
-        if (finalHighWater != null && (storedHighWater == null || finalHighWater > storedHighWater)) {
-            recordSeriesHighWater(seriesId, finalHighWater)
+
+        if (highWaterUpdates.isNotEmpty()) {
+            userPreferencesRepository?.recordSeriesHighWaterEpochDays(highWaterUpdates)
         }
         return insertedCount
+    }
+
+    private companion object {
+        const val TEMPLATE_BATCH_CHUNK_SIZE = 500
     }
 
     /**
