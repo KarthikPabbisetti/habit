@@ -664,7 +664,8 @@ class TaskRepository(
             storedHighWaterMap = storedHighWaterMap,
             rangeStart = today,
             rangeEnd = rangeEnd,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            skipMalformedSeries = true
         )
     }
 
@@ -683,7 +684,8 @@ class TaskRepository(
             storedHighWaterMap = highWaterMap,
             rangeStart = rangeStart,
             rangeEnd = rangeEnd,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            skipMalformedSeries = false
         )
     }
 
@@ -698,72 +700,85 @@ class TaskRepository(
         storedHighWaterMap: Map<String, Long>,
         rangeStart: LocalDate,
         rangeEnd: LocalDate,
-        nowMillis: Long
+        nowMillis: Long,
+        skipMalformedSeries: Boolean = false
     ): Int {
         val pendingBySeries = mutableListOf<PendingSeriesMaterialization>()
         val highWaterUpdates = linkedMapOf<String, Long>()
 
         for ((seriesId, existingSeriesRows) in rowsBySeries) {
-            val activeRows = existingSeriesRows
-                .filter { RecurrenceEngine.isRecurring(it.recurrenceRule) }
-                .sortedBy { it.dateEpochDay }
-            if (activeRows.isEmpty()) continue
+            try {
+                val activeRows = existingSeriesRows
+                    .filter {
+                        val epochDay = it.dateEpochDay
+                        epochDay != null &&
+                            TaskValidator.isValidEpochDay(epochDay) &&
+                            RecurrenceEngine.isRecurring(it.recurrenceRule)
+                    }
+                    .sortedBy { it.dateEpochDay }
+                if (activeRows.isEmpty()) continue
 
-            val existingKeys = existingSeriesRows
-                .mapNotNull { row ->
-                    val day = row.dateEpochDay
-                    if (day != null) seriesId to day else null
-                }
-                .toMutableSet()
+                val existingKeys = existingSeriesRows
+                    .mapNotNull { row ->
+                        val day = row.dateEpochDay
+                        if (day != null) seriesId to day else null
+                    }
+                    .toMutableSet()
 
-            val storedHighWater = storedHighWaterMap[seriesId]
-            val maxExistingEpochDay = activeRows.mapNotNull { it.dateEpochDay }.maxOrNull()
+                val storedHighWater = storedHighWaterMap[seriesId]
+                val maxExistingEpochDay = activeRows.mapNotNull { it.dateEpochDay }.maxOrNull()
 
-            val missingInstances = RecurrenceEngine.buildMissingInstances(
-                existingSeriesRows = activeRows,
-                rangeStart = rangeStart,
-                rangeEnd = rangeEnd,
-                existingKeys = existingKeys,
-                nowMillis = nowMillis,
-                allowBackfill = false,
-                storedHighWaterEpochDay = storedHighWater
-            )
-            if (missingInstances.isEmpty()) {
-                if (maxExistingEpochDay != null && (storedHighWater == null || maxExistingEpochDay > storedHighWater)) {
-                    highWaterUpdates[seriesId] = maxExistingEpochDay
-                }
-                continue
-            }
-
-            val acceptedInstances = mutableListOf<TaskEntity>()
-            var highestMaterializedEpochDay = maxExistingEpochDay
-            missingInstances.forEach { instance ->
-                val validated = TaskValidator.validateAndNormalize(instance)
-                val key = validated.recurrenceSeriesId?.let { sid ->
-                    validated.dateEpochDay?.let { day -> sid to day }
-                }
-                if (key != null && !existingKeys.add(key)) {
-                    return@forEach
-                }
-                acceptedInstances.add(validated)
-                val insertedDay = validated.dateEpochDay
-                if (insertedDay != null && (highestMaterializedEpochDay == null || insertedDay > highestMaterializedEpochDay!!)) {
-                    highestMaterializedEpochDay = insertedDay
-                }
-            }
-
-            if (acceptedInstances.isNotEmpty()) {
-                pendingBySeries.add(
-                    PendingSeriesMaterialization(
-                        seriesId = seriesId,
-                        templateTaskId = activeRows.last().id,
-                        instances = acceptedInstances
-                    )
+                val missingInstances = RecurrenceEngine.buildMissingInstances(
+                    existingSeriesRows = activeRows,
+                    rangeStart = rangeStart,
+                    rangeEnd = rangeEnd,
+                    existingKeys = existingKeys,
+                    nowMillis = nowMillis,
+                    allowBackfill = false,
+                    storedHighWaterEpochDay = storedHighWater
                 )
-            }
-            val finalHighWater = highestMaterializedEpochDay
-            if (finalHighWater != null && (storedHighWater == null || finalHighWater > storedHighWater)) {
-                highWaterUpdates[seriesId] = finalHighWater
+                if (missingInstances.isEmpty()) {
+                    if (maxExistingEpochDay != null && (storedHighWater == null || maxExistingEpochDay > storedHighWater)) {
+                        highWaterUpdates[seriesId] = maxExistingEpochDay
+                    }
+                    continue
+                }
+
+                val acceptedInstances = mutableListOf<TaskEntity>()
+                var highestMaterializedEpochDay = maxExistingEpochDay
+                missingInstances.forEach { instance ->
+                    val validated = TaskValidator.validateAndNormalize(instance)
+                    val key = validated.recurrenceSeriesId?.let { sid ->
+                        validated.dateEpochDay?.let { day -> sid to day }
+                    }
+                    if (key != null && !existingKeys.add(key)) {
+                        return@forEach
+                    }
+                    acceptedInstances.add(validated)
+                    val insertedDay = validated.dateEpochDay
+                    if (insertedDay != null && (highestMaterializedEpochDay == null || insertedDay > highestMaterializedEpochDay!!)) {
+                        highestMaterializedEpochDay = insertedDay
+                    }
+                }
+
+                if (acceptedInstances.isNotEmpty()) {
+                    pendingBySeries.add(
+                        PendingSeriesMaterialization(
+                            seriesId = seriesId,
+                            templateTaskId = activeRows.last().id,
+                            instances = acceptedInstances
+                        )
+                    )
+                }
+                val finalHighWater = highestMaterializedEpochDay
+                if (finalHighWater != null && (storedHighWater == null || finalHighWater > storedHighWater)) {
+                    highWaterUpdates[seriesId] = finalHighWater
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!skipMalformedSeries) throw e
+                // Skip malformed series rows so a single corrupted series cannot block or crash sync.
             }
         }
 
