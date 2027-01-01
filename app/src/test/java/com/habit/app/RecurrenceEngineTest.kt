@@ -13,6 +13,7 @@ import com.habit.app.data.repo.TaskRepository
 import com.habit.app.domain.RecurrenceEditScope
 import com.habit.app.domain.RecurrenceEngine
 import com.habit.app.domain.SystemAnchorFactory
+import com.habit.app.domain.TaskValidator
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
@@ -538,5 +539,74 @@ class RecurrenceEngineTest {
         val legacyAfter = repository.observeTasksForDate(legacyDay.toEpochDay()).first()
         assertEquals(400, legacyAfter.first { it.task.title == "Morning Bell" }.task.startMinuteOfDay)
         assertEquals(1400, legacyAfter.first { it.task.title == "Rest Time" }.task.startMinuteOfDay)
+    }
+
+    @Test
+    fun buildMissingInstancesSkipsOutOfRangeAndBoundaryDatesWithoutThrowing() {
+        val today = LocalDate.of(2026, 12, 19)
+        val corruptedRows = listOf(
+            TaskEntity(
+                id = 1L,
+                title = "Overflow Date",
+                dateEpochDay = 400_000_000_000L,
+                startMinuteOfDay = 540,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "corrupt-1",
+                createdAtMillis = 1L
+            ),
+            TaskEntity(
+                id = 2L,
+                title = "LocalDate Max",
+                dateEpochDay = LocalDate.MAX.toEpochDay(),
+                startMinuteOfDay = 540,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "corrupt-1",
+                createdAtMillis = 2L
+            ),
+            TaskEntity(
+                id = 3L,
+                title = "Min Long",
+                dateEpochDay = Long.MIN_VALUE,
+                startMinuteOfDay = 540,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "corrupt-1",
+                createdAtMillis = 3L
+            )
+        )
+
+        val generatedForCorrupt = RecurrenceEngine.buildMissingInstances(
+            existingSeriesRows = corruptedRows,
+            rangeStart = today,
+            rangeEnd = today.plusDays(RecurrenceEngine.DEFAULT_HORIZON_DAYS),
+            storedHighWaterEpochDay = LocalDate.MAX.toEpochDay()
+        )
+        assertTrue(generatedForCorrupt.isEmpty())
+
+        // Boundary date at TaskValidator.MAX_EPOCH_DAY must not overflow plusDays(1) or materialize past MAX_EPOCH_DAY.
+        val maxBoundaryRow = TaskEntity(
+            id = 4L,
+            title = "Max Boundary",
+            dateEpochDay = TaskValidator.MAX_EPOCH_DAY,
+            startMinuteOfDay = 540,
+            recurrenceRule = RecurrenceEngine.RULE_DAILY,
+            recurrenceSeriesId = "boundary-series",
+            createdAtMillis = 4L
+        )
+        val maxDate = LocalDate.ofEpochDay(TaskValidator.MAX_EPOCH_DAY)
+        val generatedAtBoundary = RecurrenceEngine.buildMissingInstances(
+            existingSeriesRows = listOf(maxBoundaryRow),
+            rangeStart = maxDate,
+            rangeEnd = maxDate.plusDays(RecurrenceEngine.DEFAULT_HORIZON_DAYS)
+        )
+        assertTrue(generatedAtBoundary.isEmpty())
+
+        // Direct generateOccurrenceDates call at LocalDate.MAX must not throw DateTimeException.
+        val dailyAtMax = RecurrenceEngine.generateOccurrenceDates(
+            anchorDate = LocalDate.MAX,
+            rule = RecurrenceEngine.RULE_DAILY,
+            rangeStart = LocalDate.MAX,
+            rangeEnd = LocalDate.MAX
+        )
+        assertEquals(listOf(LocalDate.MAX), dailyAtMax)
     }
 }

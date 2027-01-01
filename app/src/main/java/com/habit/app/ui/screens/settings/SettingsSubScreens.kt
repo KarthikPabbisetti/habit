@@ -1,5 +1,6 @@
 package com.habit.app.ui.screens.settings
 
+import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -370,12 +371,34 @@ fun AdvancedSettingsScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             try {
-                val json = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        stream.bufferedReader(Charsets.UTF_8).readText()
+                val parsed = withContext(Dispatchers.IO) {
+                    val declaredSize = runCatching {
+                        context.contentResolver.query(
+                            uri,
+                            arrayOf(OpenableColumns.SIZE),
+                            null,
+                            null,
+                            null
+                        )?.use { cursor ->
+                            val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (sizeIndex >= 0 && cursor.moveToFirst() && !cursor.isNull(sizeIndex)) {
+                                cursor.getLong(sizeIndex)
+                            } else {
+                                null
+                            }
+                        }
+                    }.getOrNull()
+                    if (declaredSize != null && declaredSize > LocalBackupManager.MAX_BACKUP_BYTES) {
+                        throw IllegalArgumentException(
+                            "Backup file exceeds maximum allowed size of " +
+                                "${LocalBackupManager.MAX_BACKUP_BYTES / (1024 * 1024)} MB."
+                        )
+                    }
+                    val json = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        LocalBackupManager.readBoundedUtf8(stream)
                     } ?: throw IllegalStateException("Could not read selected file.")
+                    LocalBackupManager.parseFromJson(json)
                 }
-                val parsed = LocalBackupManager.parseFromJson(json)
                 pendingImport = parsed
             } catch (e: Exception) {
                 statusIsError = true

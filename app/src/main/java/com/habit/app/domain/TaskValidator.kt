@@ -17,7 +17,12 @@ object TaskValidator {
     const val MAX_DURATION_MINUTES = TimeFormatting.MINUTES_PER_DAY // 1440
     const val MIN_START_MINUTE = 0
     const val MAX_START_MINUTE = TimeFormatting.MINUTES_PER_DAY - 1 // 1439
+    const val MIN_EPOCH_DAY: Long = 0L // 1970-01-01
+    const val MAX_EPOCH_DAY: Long = 376_199L // 2999-12-31
     const val DEFAULT_COLOR_HEX = "#F29F97"
+
+    fun isValidEpochDay(epochDay: Long): Boolean =
+        epochDay in MIN_EPOCH_DAY..MAX_EPOCH_DAY
 
     private val VALID_RECURRENCE_RULES = setOf(
         RecurrenceEngine.RULE_ONCE,
@@ -53,6 +58,13 @@ object TaskValidator {
 
         val isInbox = task.dateEpochDay == null
         val isRecurring = RecurrenceEngine.isRecurring(normalizedRule)
+
+        val dateEpochDay = task.dateEpochDay
+        if (dateEpochDay != null && !isValidEpochDay(dateEpochDay)) {
+            throw IllegalArgumentException(
+                "dateEpochDay must be in $MIN_EPOCH_DAY..$MAX_EPOCH_DAY, got $dateEpochDay."
+            )
+        }
 
         if (isInbox && task.startMinuteOfDay != null) {
             throw IllegalArgumentException("Inbox task cannot have a startMinuteOfDay.")

@@ -628,12 +628,18 @@ class TaskRepository(
 
         for ((seriesId, _) in grouped) {
             if (seriesId == null) continue
-            createdCount += materializeSeriesInternal(
-                seriesId = seriesId,
-                rangeStart = today,
-                rangeEnd = rangeEnd,
-                nowMillis = nowMillis
-            )
+            try {
+                createdCount += materializeSeriesInternal(
+                    seriesId = seriesId,
+                    rangeStart = today,
+                    rangeEnd = rangeEnd,
+                    nowMillis = nowMillis
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Skip malformed series rows so a single corrupted series cannot block or crash sync.
+            }
         }
         createdCount
     }

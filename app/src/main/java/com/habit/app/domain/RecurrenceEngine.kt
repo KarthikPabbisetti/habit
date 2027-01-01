@@ -2,6 +2,7 @@ package com.habit.app.domain
 
 import com.habit.app.data.db.TaskEntity
 import java.time.LocalDate
+import java.time.Year
 import java.time.YearMonth
 
 enum class RecurrenceEditScope {
@@ -52,6 +53,7 @@ object RecurrenceEngine {
                 var current = effectiveStart
                 while (!current.isAfter(rangeEnd)) {
                     dates.add(current)
+                    if (current == LocalDate.MAX) break
                     current = current.plusDays(1)
                 }
             }
@@ -60,10 +62,13 @@ object RecurrenceEngine {
                 val targetDow = anchorDate.dayOfWeek
                 var current = effectiveStart
                 while (current.dayOfWeek != targetDow) {
+                    if (current == LocalDate.MAX) return dates
                     current = current.plusDays(1)
                 }
+                val maxEpochForPlusWeek = LocalDate.MAX.toEpochDay() - 7L
                 while (!current.isAfter(rangeEnd)) {
                     dates.add(current)
+                    if (current.toEpochDay() > maxEpochForPlusWeek) break
                     current = current.plusWeeks(1)
                 }
             }
@@ -72,12 +77,14 @@ object RecurrenceEngine {
                 val anchorDay = anchorDate.dayOfMonth
                 var currentMonth = YearMonth.from(effectiveStart)
                 val endMonth = YearMonth.from(rangeEnd)
+                val maxYearMonth = YearMonth.of(Year.MAX_VALUE, 12)
                 while (!currentMonth.isAfter(endMonth)) {
                     val clampedDay = minOf(anchorDay, currentMonth.lengthOfMonth())
                     val candidate = currentMonth.atDay(clampedDay)
                     if (!candidate.isBefore(effectiveStart) && !candidate.isAfter(rangeEnd)) {
                         dates.add(candidate)
                     }
+                    if (currentMonth == maxYearMonth) break
                     currentMonth = currentMonth.plusMonths(1)
                 }
             }
@@ -109,7 +116,13 @@ object RecurrenceEngine {
         storedHighWaterEpochDay: Long? = null
     ): List<TaskEntity> {
         val scheduledRows = existingSeriesRows
-            .filter { it.recurrenceSeriesId != null && it.dateEpochDay != null && isRecurring(it.recurrenceRule) }
+            .filter {
+                val epochDay = it.dateEpochDay
+                it.recurrenceSeriesId != null &&
+                    epochDay != null &&
+                    TaskValidator.isValidEpochDay(epochDay) &&
+                    isRecurring(it.recurrenceRule)
+            }
             .sortedBy { it.dateEpochDay }
         if (scheduledRows.isEmpty()) return emptyList()
 
@@ -118,13 +131,23 @@ object RecurrenceEngine {
         val anchorRow = scheduledRows.first()
         val templateRow = scheduledRows.last()
         val seriesId = templateRow.recurrenceSeriesId ?: return emptyList()
-        val anchorDate = LocalDate.ofEpochDay(anchorRow.dateEpochDay ?: return emptyList())
-        val maxExistingDate = LocalDate.ofEpochDay(templateRow.dateEpochDay ?: return emptyList())
-        val highWaterDate = storedHighWaterEpochDay?.let { LocalDate.ofEpochDay(it) }
+        val anchorEpochDay = anchorRow.dateEpochDay ?: return emptyList()
+        val maxExistingEpochDay = templateRow.dateEpochDay ?: return emptyList()
+        val anchorDate = LocalDate.ofEpochDay(anchorEpochDay)
+        val maxExistingDate = LocalDate.ofEpochDay(maxExistingEpochDay)
+        val highWaterDate = storedHighWaterEpochDay
+            ?.takeIf { TaskValidator.isValidEpochDay(it) }
+            ?.let { LocalDate.ofEpochDay(it) }
         val maxSeenDate = if (highWaterDate != null && highWaterDate.isAfter(maxExistingDate)) {
             highWaterDate
         } else {
             maxExistingDate
+        }
+
+        val maxSupportedDate = LocalDate.ofEpochDay(TaskValidator.MAX_EPOCH_DAY)
+        val effectiveRangeEnd = minOf(rangeEnd, maxSupportedDate)
+        if (!allowBackfill && !maxSeenDate.isBefore(maxSupportedDate)) {
+            return emptyList()
         }
 
         val projectionStart = if (allowBackfill) {
@@ -132,12 +155,15 @@ object RecurrenceEngine {
         } else {
             maxOf(rangeStart, maxSeenDate.plusDays(1))
         }
+        if (effectiveRangeEnd.isBefore(projectionStart)) {
+            return emptyList()
+        }
 
         val candidateDates = generateOccurrenceDates(
             anchorDate = anchorDate,
             rule = templateRow.recurrenceRule,
             rangeStart = projectionStart,
-            rangeEnd = rangeEnd
+            rangeEnd = effectiveRangeEnd
         )
 
         val newInstances = mutableListOf<TaskEntity>()

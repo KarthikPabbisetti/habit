@@ -2,6 +2,7 @@ package com.habit.app
 
 import android.app.Application
 import android.content.Context
+import android.util.Log
 import androidx.work.Configuration
 import com.habit.app.data.alarm.NotificationChannels
 import com.habit.app.data.alarm.TaskAlarmScheduler
@@ -11,6 +12,8 @@ import com.habit.app.data.prefs.UserPreferencesRepository
 import com.habit.app.data.repo.TaskRepository
 import com.habit.app.domain.RecurrenceEngine
 import com.habit.app.widget.WidgetRefreshManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,7 +22,10 @@ import java.time.LocalDate
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
-    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Uncaught exception in appScope", throwable)
+    }
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     val database: AppDatabase by lazy { AppDatabase.getInstance(appContext) }
 
@@ -57,12 +63,28 @@ class AppContainer(context: Context) {
         WidgetRefreshManager.requestCoalescedRefresh(appContext)
         appScope.launch {
             val today = LocalDate.now()
-            taskRepository.materializeRecurringThrough(
-                rangeEnd = today.plusDays(RecurrenceEngine.DEFAULT_HORIZON_DAYS),
-                today = today
-            )
-            alarmScheduler.syncAlarms(today = today)
+            try {
+                taskRepository.materializeRecurringThrough(
+                    rangeEnd = today.plusDays(RecurrenceEngine.DEFAULT_HORIZON_DAYS),
+                    today = today
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Recurring task materialization failed during alarm sync", e)
+            }
+            try {
+                alarmScheduler.syncAlarms(today = today)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Alarm sync failed", e)
+            }
         }
+    }
+
+    companion object {
+        private const val TAG = "AppContainer"
     }
 }
 

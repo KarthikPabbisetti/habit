@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.security.MessageDigest
 
 data class HabitBackupData(
@@ -37,6 +39,29 @@ object LocalBackupManager {
     const val FIELD_TASKS = "tasks"
     const val FIELD_CHECKSUM = "sha256PayloadChecksum"
 
+    const val MAX_BACKUP_BYTES = 5 * 1024 * 1024 // 5 MiB
+    const val MAX_BACKUP_CHARS = 5 * 1024 * 1024
+    const val MAX_JSON_DEPTH = 16
+    const val MAX_TASKS = 10_000
+    const val MAX_SUBTASKS_PER_TASK = 200
+    const val MAX_ALERTS_PER_TASK = 50
+    const val MAX_TOP_LEVEL_FOREIGN_KEY_ITEMS = 50_000
+    const val MAX_TITLE_LENGTH = 500
+    const val MAX_NOTES_LENGTH = 10_000
+    const val MAX_ICON_KEY_LENGTH = 100
+    const val MAX_SERIES_ID_LENGTH = 200
+    const val MAX_SUBTASK_TITLE_LENGTH = 500
+    const val MAX_PREF_STRING_LENGTH = 500
+
+    private val NULL_BYTES = "null".toByteArray(Charsets.UTF_8)
+    private const val OPEN_BRACE_BYTE = '{'.code.toByte()
+    private const val CLOSE_BRACE_BYTE = '}'.code.toByte()
+    private const val OPEN_BRACKET_BYTE = '['.code.toByte()
+    private const val CLOSE_BRACKET_BYTE = ']'.code.toByte()
+    private const val COMMA_BYTE = ','.code.toByte()
+    private const val COLON_BYTE = ':'.code.toByte()
+    private const val STREAM_BUFFER_SIZE = 8192
+
     private val VALID_ALERT_TYPES = setOf(
         AlertFormatting.TRIGGER_AT_START,
         AlertFormatting.TRIGGER_AT_END,
@@ -45,31 +70,119 @@ object LocalBackupManager {
 
     private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
+    /**
+     * Reads UTF-8 text from [inputStream] while enforcing a strict [maxBytes] cap so
+     * oversized files fail fast with [IllegalArgumentException] before exhausting heap memory.
+     */
+    fun readBoundedUtf8(
+        inputStream: InputStream,
+        maxBytes: Int = MAX_BACKUP_BYTES
+    ): String {
+        require(maxBytes > 0) { "maxBytes must be positive." }
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        val output = ByteArrayOutputStream()
+        var totalBytes = 0
+        while (true) {
+            val read = inputStream.read(buffer)
+            if (read == -1) break
+            totalBytes += read
+            if (totalBytes > maxBytes) {
+                throw IllegalArgumentException(
+                    "Backup file exceeds maximum allowed size of ${maxBytes / (1024 * 1024)} MB."
+                )
+            }
+            output.write(buffer, 0, read)
+        }
+        return String(output.toByteArray(), Charsets.UTF_8)
+    }
+
     fun computeCanonicalSha256(payload: JSONObject): String {
-        val canonical = canonicalizeJson(payload)
         val digest = MessageDigest.getInstance("SHA-256")
-            .digest(canonical.toByteArray(Charsets.UTF_8))
-        return digest.joinToString(separator = "") { byte ->
+        updateCanonicalDigest(payload, digest, depth = 0)
+        return digest.digest().joinToString(separator = "") { byte ->
             "%02x".format(byte.toInt() and 0xFF)
         }
     }
 
-    private fun canonicalizeJson(value: Any?): String = when (value) {
-        null, JSONObject.NULL -> "null"
-        is JSONObject -> {
-            val keys = value.keys().asSequence().toList().sorted()
-            keys.joinToString(prefix = "{", postfix = "}", separator = ",") { key ->
-                "${JSONObject.quote(key)}:${canonicalizeJson(value.get(key))}"
+    private fun updateCanonicalDigest(
+        value: Any?,
+        digest: MessageDigest,
+        depth: Int
+    ) {
+        when (value) {
+            null, JSONObject.NULL -> digest.update(NULL_BYTES)
+            is JSONObject -> {
+                val nextDepth = depth + 1
+                if (nextDepth > MAX_JSON_DEPTH) {
+                    throw IllegalArgumentException(
+                        "Backup file exceeds maximum JSON nesting depth of $MAX_JSON_DEPTH."
+                    )
+                }
+                digest.update(OPEN_BRACE_BYTE)
+                val keys = value.keys().asSequence().toList().sorted()
+                keys.forEachIndexed { index, key ->
+                    if (index > 0) {
+                        digest.update(COMMA_BYTE)
+                    }
+                    digest.update(JSONObject.quote(key).toByteArray(Charsets.UTF_8))
+                    digest.update(COLON_BYTE)
+                    updateCanonicalDigest(value.get(key), digest, nextDepth)
+                }
+                digest.update(CLOSE_BRACE_BYTE)
+            }
+            is JSONArray -> {
+                val nextDepth = depth + 1
+                if (nextDepth > MAX_JSON_DEPTH) {
+                    throw IllegalArgumentException(
+                        "Backup file exceeds maximum JSON nesting depth of $MAX_JSON_DEPTH."
+                    )
+                }
+                digest.update(OPEN_BRACKET_BYTE)
+                for (idx in 0 until value.length()) {
+                    if (idx > 0) {
+                        digest.update(COMMA_BYTE)
+                    }
+                    updateCanonicalDigest(value.get(idx), digest, nextDepth)
+                }
+                digest.update(CLOSE_BRACKET_BYTE)
+            }
+            is String -> digest.update(JSONObject.quote(value).toByteArray(Charsets.UTF_8))
+            is Number, is Boolean -> digest.update(value.toString().toByteArray(Charsets.UTF_8))
+            else -> digest.update(JSONObject.quote(value.toString()).toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    private fun validateJsonNestingDepth(json: String, maxDepth: Int = MAX_JSON_DEPTH) {
+        var inString = false
+        var escaped = false
+        var depth = 0
+        for (i in 0 until json.length) {
+            val ch = json[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{', '[' -> {
+                        depth++
+                        if (depth > maxDepth) {
+                            throw IllegalArgumentException(
+                                "Backup file exceeds maximum JSON nesting depth of $maxDepth."
+                            )
+                        }
+                    }
+                    '}', ']' -> {
+                        if (depth > 0) depth--
+                    }
+                }
             }
         }
-        is JSONArray -> {
-            (0 until value.length()).joinToString(prefix = "[", postfix = "]", separator = ",") { idx ->
-                canonicalizeJson(value.get(idx))
-            }
-        }
-        is String -> JSONObject.quote(value)
-        is Number, is Boolean -> value.toString()
-        else -> JSONObject.quote(value.toString())
     }
 
     private fun buildPayloadObject(
@@ -108,6 +221,13 @@ object LocalBackupManager {
     }
 
     fun parseFromJson(json: String): HabitBackupData {
+        if (json.length > MAX_BACKUP_CHARS) {
+            throw IllegalArgumentException(
+                "Backup file exceeds maximum allowed size of $MAX_BACKUP_CHARS characters."
+            )
+        }
+        validateJsonNestingDepth(json, MAX_JSON_DEPTH)
+
         val root = try {
             JSONObject(json)
         } catch (e: JSONException) {
@@ -181,6 +301,11 @@ object LocalBackupManager {
         val preferences = decodePreferences(rawPrefsObj)
 
         // First pass: collect explicit positive task IDs and verify uniqueness.
+        if (rawTasksArray.length() > MAX_TASKS) {
+            throw IllegalArgumentException(
+                "Backup contains ${rawTasksArray.length()} tasks, exceeding the maximum of $MAX_TASKS."
+            )
+        }
         val taskIds = mutableSetOf<Long>()
         val rawTaskObjects = buildList {
             for (i in 0 until rawTasksArray.length()) {
@@ -241,6 +366,18 @@ object LocalBackupManager {
         val sanitizedPrefs = prefs.copy(
             accentColorHex = TaskValidator.sanitizeColorHex(prefs.accentColorHex)
         )
+        requireMaxLength("preferences.themeMode", sanitizedPrefs.themeMode, MAX_PREF_STRING_LENGTH)
+        requireMaxLength(
+            "preferences.durationPresetsCsv",
+            sanitizedPrefs.durationPresetsCsv,
+            MAX_PREF_STRING_LENGTH
+        )
+
+        if (backup.tasks.size > MAX_TASKS) {
+            throw IllegalArgumentException(
+                "Backup contains ${backup.tasks.size} tasks, exceeding the maximum of $MAX_TASKS."
+            )
+        }
 
         val explicitTaskIds = backup.tasks.mapNotNull { details ->
             details.task.id.takeIf { it > 0L }
@@ -250,10 +387,28 @@ object LocalBackupManager {
         }
 
         val normalizedTasks = backup.tasks.mapIndexed { idx, details ->
+            requireMaxLength("tasks[$idx].title", details.task.title, MAX_TITLE_LENGTH)
+            requireMaxLength("tasks[$idx].iconKey", details.task.iconKey, MAX_ICON_KEY_LENGTH)
+            requireMaxLength("tasks[$idx].notes", details.task.notes, MAX_NOTES_LENGTH)
+            details.task.recurrenceSeriesId?.let { seriesId ->
+                requireMaxLength("tasks[$idx].recurrenceSeriesId", seriesId, MAX_SERIES_ID_LENGTH)
+            }
+            if (details.subtasks.size > MAX_SUBTASKS_PER_TASK) {
+                throw IllegalArgumentException(
+                    "Backup task #$idx contains ${details.subtasks.size} subtasks, exceeding the maximum of $MAX_SUBTASKS_PER_TASK."
+                )
+            }
+            if (details.alerts.size > MAX_ALERTS_PER_TASK) {
+                throw IllegalArgumentException(
+                    "Backup task #$idx contains ${details.alerts.size} alerts, exceeding the maximum of $MAX_ALERTS_PER_TASK."
+                )
+            }
+
             val validatedTask = TaskValidator.validateAndNormalize(details.task)
             val parentId = validatedTask.id
 
-            details.subtasks.forEach { sub ->
+            details.subtasks.forEachIndexed { subIdx, sub ->
+                requireMaxLength("tasks[$idx].subtasks[$subIdx].title", sub.title, MAX_SUBTASK_TITLE_LENGTH)
                 if (sub.taskId < 0L) {
                     throw IllegalArgumentException("Backup subtask references invalid taskId ${sub.taskId}.")
                 }
@@ -385,6 +540,11 @@ object LocalBackupManager {
         validTaskIds: Set<Long>
     ) {
         if (array == null) return
+        if (array.length() > MAX_TOP_LEVEL_FOREIGN_KEY_ITEMS) {
+            throw IllegalArgumentException(
+                "Backup contains ${array.length()} top-level ${entityName}s, exceeding the maximum of $MAX_TOP_LEVEL_FOREIGN_KEY_ITEMS."
+            )
+        }
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
             val fkTaskId = obj.optLong("taskId", -1L)
@@ -393,6 +553,14 @@ object LocalBackupManager {
                     "Backup contains an orphaned $entityName referencing missing task #$fkTaskId."
                 )
             }
+        }
+    }
+
+    private fun requireMaxLength(fieldName: String, value: String, maxLength: Int) {
+        if (value.length > maxLength) {
+            throw IllegalArgumentException(
+                "Backup field '$fieldName' exceeds maximum length of $maxLength characters."
+            )
         }
     }
 
@@ -447,17 +615,23 @@ object LocalBackupManager {
         }
         requireMinuteInRange("allDayAlertMinuteOfDay", allDayMinute)
 
-        val accentColor = TaskValidator.sanitizeColorHex(
-            obj.optString("accentColorHex", TaskValidator.DEFAULT_COLOR_HEX)
-        )
+        val rawAccentColor = obj.optString("accentColorHex", TaskValidator.DEFAULT_COLOR_HEX)
+        requireMaxLength("preferences.accentColorHex", rawAccentColor, MAX_PREF_STRING_LENGTH)
+        val accentColor = TaskValidator.sanitizeColorHex(rawAccentColor)
+
+        val themeMode = obj.optString("themeMode", UserPreferences.THEME_MODE_SYSTEM)
+        requireMaxLength("preferences.themeMode", themeMode, MAX_PREF_STRING_LENGTH)
+
+        val durationPresetsCsv = obj.optString("durationPresetsCsv", UserPreferences.DEFAULT_DURATION_PRESETS_CSV)
+        requireMaxLength("preferences.durationPresetsCsv", durationPresetsCsv, MAX_PREF_STRING_LENGTH)
 
         return UserPreferences(
             onboardingCompleted = obj.optBoolean("onboardingCompleted", true),
             wakeUpMinuteOfDay = wakeMinute,
             sleepMinuteOfDay = sleepMinute,
             accentColorHex = accentColor,
-            themeMode = obj.optString("themeMode", UserPreferences.THEME_MODE_SYSTEM),
-            durationPresetsCsv = obj.optString("durationPresetsCsv", UserPreferences.DEFAULT_DURATION_PRESETS_CSV)
+            themeMode = themeMode,
+            durationPresetsCsv = durationPresetsCsv
                 .ifBlank { UserPreferences.DEFAULT_DURATION_PRESETS_CSV },
             defaultAlertsEnabled = obj.optBoolean("defaultAlertsEnabled", true),
             defaultAlertStart = obj.optBoolean("defaultAlertStart", true),
@@ -534,34 +708,67 @@ object LocalBackupManager {
             rawMinute
         }
 
+        val title = obj.optString("title", "Untitled Task").ifBlank { "Untitled Task" }
+        requireMaxLength("tasks[$taskIndex].title", title, MAX_TITLE_LENGTH)
+
+        val iconKey = obj.optString("iconKey", "task").ifBlank { "task" }
+        requireMaxLength("tasks[$taskIndex].iconKey", iconKey, MAX_ICON_KEY_LENGTH)
+
+        val notes = obj.optString("notes", "")
+        requireMaxLength("tasks[$taskIndex].notes", notes, MAX_NOTES_LENGTH)
+
+        val recurrenceSeriesId = if (!obj.has("recurrenceSeriesId") || obj.isNull("recurrenceSeriesId")) {
+            null
+        } else {
+            obj.optString("recurrenceSeriesId").also {
+                requireMaxLength("tasks[$taskIndex].recurrenceSeriesId", it, MAX_SERIES_ID_LENGTH)
+            }
+        }
+
+        val dateEpochDay = if (!obj.has("dateEpochDay") || obj.isNull("dateEpochDay")) {
+            null
+        } else {
+            val rawDate = obj.opt("dateEpochDay")
+            val parsedEpochDay = when (rawDate) {
+                is Byte, is Short, is Int, is Long -> (rawDate as Number).toLong()
+                else -> throw IllegalArgumentException(
+                    "Backup field 'tasks[$taskIndex].dateEpochDay' must be an integer."
+                )
+            }
+            if (!TaskValidator.isValidEpochDay(parsedEpochDay)) {
+                throw IllegalArgumentException(
+                    "Backup field 'tasks[$taskIndex].dateEpochDay' must be in " +
+                        "${TaskValidator.MIN_EPOCH_DAY}..${TaskValidator.MAX_EPOCH_DAY}, got $parsedEpochDay."
+                )
+            }
+            parsedEpochDay
+        }
+
         val rawTask = TaskEntity(
             id = taskId,
-            title = obj.optString("title", "Untitled Task").ifBlank { "Untitled Task" },
-            iconKey = obj.optString("iconKey", "task").ifBlank { "task" },
+            title = title,
+            iconKey = iconKey,
             colorHex = TaskValidator.sanitizeColorHex(
                 obj.optString("colorHex", TaskValidator.DEFAULT_COLOR_HEX)
             ),
-            dateEpochDay = if (!obj.has("dateEpochDay") || obj.isNull("dateEpochDay")) {
-                null
-            } else {
-                obj.optLong("dateEpochDay")
-            },
+            dateEpochDay = dateEpochDay,
             startMinuteOfDay = startMinuteOfDay,
             durationMinutes = obj.optInt("durationMinutes", 30),
             isCompleted = obj.optBoolean("isCompleted", false),
-            notes = obj.optString("notes", ""),
+            notes = notes,
             recurrenceRule = obj.optString("recurrenceRule", "ONCE").ifBlank { "ONCE" },
-            recurrenceSeriesId = if (!obj.has("recurrenceSeriesId") || obj.isNull("recurrenceSeriesId")) {
-                null
-            } else {
-                obj.optString("recurrenceSeriesId")
-            },
+            recurrenceSeriesId = recurrenceSeriesId,
             isSystemAnchor = obj.optBoolean("isSystemAnchor", false),
             createdAtMillis = obj.optLong("createdAtMillis", System.currentTimeMillis())
         )
         val task = TaskValidator.validateAndNormalize(rawTask)
 
         val subtasksArray = obj.optJSONArray("subtasks") ?: JSONArray()
+        if (subtasksArray.length() > MAX_SUBTASKS_PER_TASK) {
+            throw IllegalArgumentException(
+                "Backup task #$taskIndex contains ${subtasksArray.length()} subtasks, exceeding the maximum of $MAX_SUBTASKS_PER_TASK."
+            )
+        }
         val subtasks = buildList {
             for (i in 0 until subtasksArray.length()) {
                 val subObj = subtasksArray.optJSONObject(i) ?: continue
@@ -575,11 +782,13 @@ object LocalBackupManager {
                         "Backup subtask at tasks[$taskIndex].subtasks[$i] references missing task #$fkTaskId."
                     )
                 }
+                val subTitle = subObj.optString("title", "")
+                requireMaxLength("tasks[$taskIndex].subtasks[$i].title", subTitle, MAX_SUBTASK_TITLE_LENGTH)
                 add(
                     SubtaskEntity(
                         id = 0L,
                         taskId = fkTaskId,
-                        title = subObj.optString("title", ""),
+                        title = subTitle,
                         isCompleted = subObj.optBoolean("isCompleted", false),
                         sortOrder = subObj.optInt("sortOrder", i)
                     )
@@ -588,6 +797,11 @@ object LocalBackupManager {
         }
 
         val alertsArray = obj.optJSONArray("alerts") ?: JSONArray()
+        if (alertsArray.length() > MAX_ALERTS_PER_TASK) {
+            throw IllegalArgumentException(
+                "Backup task #$taskIndex contains ${alertsArray.length()} alerts, exceeding the maximum of $MAX_ALERTS_PER_TASK."
+            )
+        }
         val alerts = buildList {
             for (i in 0 until alertsArray.length()) {
                 val alertObj = alertsArray.optJSONObject(i) ?: continue
