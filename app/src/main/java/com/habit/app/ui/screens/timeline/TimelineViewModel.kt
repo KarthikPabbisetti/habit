@@ -132,13 +132,14 @@ class TimelineViewModel(
             _visibleWeekStart,
             _selectedDate,
             _calendarRefreshTrigger
-        ) { selection, weekStart, selectedDate, _ ->
+        ) { selection, weekStart, selectedDate, refreshToken ->
             CalendarQueryKey(
                 selection = selection,
                 startDate = minOf(weekStart, selectedDate),
-                endDate = maxOf(weekStart.plusDays(6), selectedDate)
+                endDate = maxOf(weekStart.plusDays(6), selectedDate),
+                refreshToken = refreshToken
             )
-        }.flatMapLatest { key ->
+        }.distinctUntilChanged().flatMapLatest { key ->
             val repo = deviceCalendarRepository
             if (repo == null || !key.selection.enabled || key.selection.selectedIds.isEmpty()) {
                 flowOf(emptyMap())
@@ -463,7 +464,8 @@ class TimelineViewModel(
     private data class CalendarQueryKey(
         val selection: CalendarImportSelection,
         val startDate: LocalDate,
-        val endDate: LocalDate
+        val endDate: LocalDate,
+        val refreshToken: Int
     )
 
     private data class ClockAndSelection(

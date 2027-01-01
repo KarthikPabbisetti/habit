@@ -368,4 +368,306 @@ class CalendarEventMapperTest {
         assertEquals(setOf(1L, 5L, 42L), UserPreferences.parseCalendarIdsCsv(" 5, 1, bad, -3, 5, 42, "))
         assertEquals("1,5,42", UserPreferences.formatCalendarIdsCsv(setOf(42L, 1L, 5L, -2L)))
     }
+
+    private fun mapPerDayReference(
+        rawInstances: List<RawCalendarInstance>,
+        startDate: LocalDate,
+        endDate: LocalDate,
+        zoneId: ZoneId
+    ): Map<LocalDate, List<ExternalCalendarEvent>> {
+        val result = linkedMapOf<LocalDate, List<ExternalCalendarEvent>>()
+        var date = startDate
+        while (!date.isAfter(endDate)) {
+            val events = CalendarEventMapper.mapRawInstancesToDayEvents(rawInstances, date, zoneId)
+            if (events.isNotEmpty()) {
+                result[date] = events
+            }
+            date = date.plusDays(1)
+        }
+        return result
+    }
+
+    @Test
+    fun mapRawInstancesToDateRangeMatchesPerDayMappingAcrossEdgeCases() {
+        val zones = listOf(
+            ZoneId.of("Asia/Kolkata"),
+            ZoneId.of("America/New_York"),
+            ZoneOffset.UTC
+        )
+        val rangeStart = LocalDate.of(2027, 1, 1)
+        val rangeEnd = LocalDate.of(2027, 1, 7)
+
+        for (zone in zones) {
+            val raw = listOf(
+                // Multi-day UTC all-day event starting before range and ending mid-range
+                RawCalendarInstance(
+                    eventId = 100L,
+                    instanceId = 1000L,
+                    calendarId = 1L,
+                    calendarName = "Holidays",
+                    title = "  Winter Break  ",
+                    colorHex = "#1a8b64",
+                    beginMillis = utcMillis(LocalDate.of(2026, 12, 30)),
+                    endMillis = utcMillis(LocalDate.of(2027, 1, 3)),
+                    allDay = true,
+                    location = "  Home  ",
+                    description = "  Family  "
+                ),
+                // Single-day all-day event with zero-length endMillis (must still cover 1 day)
+                RawCalendarInstance(
+                    eventId = 101L,
+                    instanceId = 1001L,
+                    calendarId = 1L,
+                    calendarName = "",
+                    title = "   ",
+                    colorHex = "not-a-color",
+                    beginMillis = utcMillis(LocalDate.of(2027, 1, 4)),
+                    endMillis = utcMillis(LocalDate.of(2027, 1, 4)),
+                    allDay = true
+                ),
+                // Multi-day timed overnight event spanning 3 days
+                RawCalendarInstance(
+                    eventId = 102L,
+                    instanceId = 1002L,
+                    calendarId = 2L,
+                    calendarName = "Work",
+                    title = "On-Call Shift",
+                    colorHex = "#2E5278",
+                    beginMillis = localMillis(LocalDate.of(2027, 1, 1), 22, 15, zone),
+                    endMillis = localMillis(LocalDate.of(2027, 1, 3), 3, 30, zone),
+                    allDay = false
+                ),
+                // Timed event ending exactly at midnight (must NOT spill onto Jan 5)
+                RawCalendarInstance(
+                    eventId = 103L,
+                    instanceId = 1003L,
+                    calendarId = 2L,
+                    calendarName = "Work",
+                    title = "Late Deploy",
+                    colorHex = "#6685A4",
+                    beginMillis = localMillis(LocalDate.of(2027, 1, 4), 23, 0, zone),
+                    endMillis = localMillis(LocalDate.of(2027, 1, 5), 0, 0, zone),
+                    allDay = false
+                ),
+                // Zero-duration timed event (must clamp to 1 minute)
+                RawCalendarInstance(
+                    eventId = 104L,
+                    instanceId = 1004L,
+                    calendarId = 2L,
+                    calendarName = "Work",
+                    title = "Reminder",
+                    colorHex = "#6685A4",
+                    beginMillis = localMillis(LocalDate.of(2027, 1, 5), 9, 0, zone),
+                    endMillis = localMillis(LocalDate.of(2027, 1, 5), 9, 0, zone),
+                    allDay = false
+                ),
+                // Canceled event (excluded)
+                RawCalendarInstance(
+                    eventId = 105L,
+                    instanceId = 1005L,
+                    calendarId = 2L,
+                    calendarName = "Work",
+                    title = "Canceled",
+                    colorHex = "#6685A4",
+                    beginMillis = localMillis(LocalDate.of(2027, 1, 2), 10, 0, zone),
+                    endMillis = localMillis(LocalDate.of(2027, 1, 2), 11, 0, zone),
+                    allDay = false,
+                    status = CalendarContract.Events.STATUS_CANCELED
+                ),
+                // Declined event (excluded)
+                RawCalendarInstance(
+                    eventId = 106L,
+                    instanceId = 1006L,
+                    calendarId = 2L,
+                    calendarName = "Work",
+                    title = "Declined",
+                    colorHex = "#6685A4",
+                    beginMillis = localMillis(LocalDate.of(2027, 1, 2), 10, 0, zone),
+                    endMillis = localMillis(LocalDate.of(2027, 1, 2), 11, 0, zone),
+                    allDay = false,
+                    selfAttendeeStatus = CalendarContract.Attendees.ATTENDEE_STATUS_DECLINED
+                ),
+                // Duplicate (eventId, beginMillis) of event 102 (collapsed)
+                RawCalendarInstance(
+                    eventId = 102L,
+                    instanceId = 9999L,
+                    calendarId = 2L,
+                    calendarName = "Work",
+                    title = "Duplicate On-Call Shift",
+                    colorHex = "#000000",
+                    beginMillis = localMillis(LocalDate.of(2027, 1, 1), 22, 15, zone),
+                    endMillis = localMillis(LocalDate.of(2027, 1, 3), 3, 30, zone),
+                    allDay = false
+                ),
+                // Out-of-range events (before and after week)
+                RawCalendarInstance(
+                    eventId = 107L,
+                    instanceId = 1007L,
+                    calendarId = 2L,
+                    calendarName = "Work",
+                    title = "Before Range",
+                    colorHex = "#6685A4",
+                    beginMillis = localMillis(LocalDate.of(2026, 12, 31), 10, 0, zone),
+                    endMillis = localMillis(LocalDate.of(2026, 12, 31), 11, 0, zone),
+                    allDay = false
+                ),
+                RawCalendarInstance(
+                    eventId = 108L,
+                    instanceId = 1008L,
+                    calendarId = 2L,
+                    calendarName = "Work",
+                    title = "After Range",
+                    colorHex = "#6685A4",
+                    beginMillis = localMillis(LocalDate.of(2027, 1, 8), 10, 0, zone),
+                    endMillis = localMillis(LocalDate.of(2027, 1, 8), 11, 0, zone),
+                    allDay = false
+                )
+            )
+
+            val bucketed = CalendarEventMapper.mapRawInstancesToDateRange(raw, rangeStart, rangeEnd, zone)
+            val perDay = mapPerDayReference(raw, rangeStart, rangeEnd, zone)
+
+            assertEquals("Date keys mismatch in $zone", perDay.keys.toList(), bucketed.keys.toList())
+            assertEquals("Bucketed map mismatch in $zone", perDay, bucketed)
+            assertFalse("Jan 5 should not contain Late Deploy in $zone", bucketed[LocalDate.of(2027, 1, 5)].orEmpty().any { it.eventId == 103L })
+            assertTrue("Jan 6 & Jan 7 should be absent (empty days omitted) in $zone", !bucketed.containsKey(LocalDate.of(2027, 1, 6)) && !bucketed.containsKey(LocalDate.of(2027, 1, 7)))
+        }
+
+        // Inverted range returns empty map
+        assertTrue(
+            CalendarEventMapper.mapRawInstancesToDateRange(
+                rawInstances = listOf(
+                    RawCalendarInstance(
+                        eventId = 1L,
+                        instanceId = 1L,
+                        calendarId = 1L,
+                        calendarName = "Work",
+                        title = "Test",
+                        colorHex = "#1A8B64",
+                        beginMillis = utcMillis(jan1),
+                        endMillis = utcMillis(jan2),
+                        allDay = true
+                    )
+                ),
+                startDate = jan2,
+                endDate = jan1,
+                zoneId = ZoneOffset.UTC
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun mapRawInstancesToDateRangePreservesDstTransitions() {
+        val nyZone = ZoneId.of("America/New_York")
+
+        // Spring forward: 2026-03-08 (23-hour day, 02:00 jumps to 03:00)
+        val springStart = LocalDate.of(2026, 3, 7)
+        val springEnd = LocalDate.of(2026, 3, 9)
+        val springRaw = listOf(
+            RawCalendarInstance(
+                eventId = 201L,
+                instanceId = 2001L,
+                calendarId = 1L,
+                calendarName = "Work",
+                title = "Spring Overnight",
+                colorHex = "#1A8B64",
+                beginMillis = localMillis(LocalDate.of(2026, 3, 7), 23, 0, nyZone),
+                endMillis = localMillis(LocalDate.of(2026, 3, 8), 4, 0, nyZone),
+                allDay = false
+            ),
+            RawCalendarInstance(
+                eventId = 202L,
+                instanceId = 2002L,
+                calendarId = 1L,
+                calendarName = "Work",
+                title = "Spring Full Span",
+                colorHex = "#2E5278",
+                beginMillis = localMillis(LocalDate.of(2026, 3, 7), 20, 0, nyZone),
+                endMillis = localMillis(LocalDate.of(2026, 3, 9), 2, 0, nyZone),
+                allDay = false
+            )
+        )
+        assertEquals(
+            mapPerDayReference(springRaw, springStart, springEnd, nyZone),
+            CalendarEventMapper.mapRawInstancesToDateRange(springRaw, springStart, springEnd, nyZone)
+        )
+
+        // Fall back: 2026-11-01 (25-hour day, 02:00 repeats)
+        val fallStart = LocalDate.of(2026, 10, 31)
+        val fallEnd = LocalDate.of(2026, 11, 2)
+        val fallRaw = listOf(
+            RawCalendarInstance(
+                eventId = 203L,
+                instanceId = 2003L,
+                calendarId = 1L,
+                calendarName = "Work",
+                title = "Fall Overnight",
+                colorHex = "#1A8B64",
+                beginMillis = localMillis(LocalDate.of(2026, 10, 31), 23, 0, nyZone),
+                endMillis = localMillis(LocalDate.of(2026, 11, 1), 3, 0, nyZone),
+                allDay = false
+            ),
+            RawCalendarInstance(
+                eventId = 204L,
+                instanceId = 2004L,
+                calendarId = 1L,
+                calendarName = "Work",
+                title = "Fall Full Span",
+                colorHex = "#2E5278",
+                beginMillis = localMillis(LocalDate.of(2026, 10, 31), 20, 0, nyZone),
+                endMillis = localMillis(LocalDate.of(2026, 11, 2), 2, 0, nyZone),
+                allDay = false
+            )
+        )
+        assertEquals(
+            mapPerDayReference(fallRaw, fallStart, fallEnd, nyZone),
+            CalendarEventMapper.mapRawInstancesToDateRange(fallRaw, fallStart, fallEnd, nyZone)
+        )
+    }
+
+    @Test
+    fun mapRawInstancesToDateRangeMatchesPerDayOnSevenDay200EventFixture() {
+        val zone = ZoneId.of("America/New_York")
+        val weekStart = LocalDate.of(2027, 1, 3) // Sunday
+        val weekEnd = weekStart.plusDays(6)
+
+        val raw = (0 until 200).map { i ->
+            val dayOffset = i % 7
+            val date = weekStart.plusDays(dayOffset.toLong())
+            if (i % 10 == 0) {
+                RawCalendarInstance(
+                    eventId = i.toLong(),
+                    instanceId = i.toLong(),
+                    calendarId = 1L,
+                    calendarName = "Personal",
+                    title = "All Day #$i",
+                    colorHex = "#1A8B64",
+                    beginMillis = utcMillis(date),
+                    endMillis = utcMillis(date.plusDays(if (i % 20 == 0) 2L else 1L)),
+                    allDay = true
+                )
+            } else {
+                val startHour = (i * 3) % 24
+                val startMin = (i * 7) % 60
+                val durationMin = 30 + (i % 4) * 45
+                val begin = localMillis(date, startHour, startMin, zone)
+                RawCalendarInstance(
+                    eventId = i.toLong(),
+                    instanceId = i.toLong(),
+                    calendarId = 2L,
+                    calendarName = "Work",
+                    title = "Meeting #$i",
+                    colorHex = "#6685A4",
+                    beginMillis = begin,
+                    endMillis = begin + durationMin * 60_000L,
+                    allDay = false
+                )
+            }
+        }
+
+        val bucketed = CalendarEventMapper.mapRawInstancesToDateRange(raw, weekStart, weekEnd, zone)
+        val perDay = mapPerDayReference(raw, weekStart, weekEnd, zone)
+        assertEquals(perDay, bucketed)
+        assertEquals(7, bucketed.size)
+    }
 }

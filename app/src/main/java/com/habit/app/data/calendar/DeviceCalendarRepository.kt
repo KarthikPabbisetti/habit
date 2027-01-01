@@ -132,8 +132,6 @@ class DeviceCalendarRepository(
             return@withContext emptyMap()
         }
 
-        val calendarsById = getAvailableCalendars().associateBy { it.id }
-
         // Pad query range in UTC so all-day UTC events and timezone edges are never clipped out.
         val queryStartMillis = startDate.minusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
         val queryEndMillis = endDate.plusDays(2).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
@@ -165,6 +163,7 @@ class DeviceCalendarRepository(
         val selectionArgs = sortedIds.map { it.toString() }.toTypedArray()
 
         val rawInstances = ArrayList<RawCalendarInstance>()
+        var needsCalendarFallback = false
         try {
             contentResolver.query(
                 instancesUri,
@@ -191,16 +190,12 @@ class DeviceCalendarRepository(
                     if (eventIdIdx < 0 || calendarIdIdx < 0 || beginIdx < 0 || endIdx < 0) continue
 
                     val calendarId = cursor.getLong(calendarIdIdx)
-                    val fallbackCalendar = calendarsById[calendarId]
 
-                    val calendarName = if (calendarNameIdx >= 0 && !cursor.isNull(calendarNameIdx)) {
-                        cursor.getString(calendarNameIdx).orEmpty().ifBlank {
-                            fallbackCalendar?.displayName ?: "Calendar"
-                        }
+                    val rawCalendarName = if (calendarNameIdx >= 0 && !cursor.isNull(calendarNameIdx)) {
+                        cursor.getString(calendarNameIdx).orEmpty()
                     } else {
-                        fallbackCalendar?.displayName ?: "Calendar"
+                        ""
                     }
-
                     val colorInt = if (colorIdx >= 0 && !cursor.isNull(colorIdx)) {
                         cursor.getInt(colorIdx)
                     } else {
@@ -209,7 +204,10 @@ class DeviceCalendarRepository(
                     val colorHex = if (colorInt != null && colorInt != 0) {
                         CalendarEventMapper.formatColorHex(colorInt)
                     } else {
-                        fallbackCalendar?.colorHex ?: CalendarEventMapper.DEFAULT_CALENDAR_COLOR_HEX
+                        ""
+                    }
+                    if (rawCalendarName.isBlank() || colorHex.isEmpty()) {
+                        needsCalendarFallback = true
                     }
 
                     val instanceId = if (instanceIdIdx >= 0 && !cursor.isNull(instanceIdIdx)) {
@@ -223,7 +221,7 @@ class DeviceCalendarRepository(
                             eventId = cursor.getLong(eventIdIdx),
                             instanceId = instanceId,
                             calendarId = calendarId,
-                            calendarName = calendarName,
+                            calendarName = rawCalendarName,
                             title = if (titleIdx >= 0 && !cursor.isNull(titleIdx)) {
                                 cursor.getString(titleIdx).orEmpty()
                             } else {
@@ -263,20 +261,36 @@ class DeviceCalendarRepository(
             return@withContext emptyMap()
         }
 
-        val byDate = linkedMapOf<LocalDate, List<ExternalCalendarEvent>>()
-        var date = startDate
-        while (!date.isAfter(endDate)) {
-            val dayEvents = CalendarEventMapper.mapRawInstancesToDayEvents(
-                rawInstances = rawInstances,
-                targetDate = date,
-                zoneId = zoneId
-            )
-            if (dayEvents.isNotEmpty()) {
-                byDate[date] = dayEvents
+        if (needsCalendarFallback && rawInstances.isNotEmpty()) {
+            val calendarsById = getAvailableCalendars().associateBy { it.id }
+            for (index in rawInstances.indices) {
+                val raw = rawInstances[index]
+                val needsName = raw.calendarName.isBlank()
+                val needsColor = raw.colorHex.isEmpty()
+                if (needsName || needsColor) {
+                    val fallbackCalendar = calendarsById[raw.calendarId]
+                    rawInstances[index] = raw.copy(
+                        calendarName = if (needsName) {
+                            fallbackCalendar?.displayName ?: "Calendar"
+                        } else {
+                            raw.calendarName
+                        },
+                        colorHex = if (needsColor) {
+                            fallbackCalendar?.colorHex ?: CalendarEventMapper.DEFAULT_CALENDAR_COLOR_HEX
+                        } else {
+                            raw.colorHex
+                        }
+                    )
+                }
             }
-            date = date.plusDays(1)
         }
-        byDate
+
+        CalendarEventMapper.mapRawInstancesToDateRange(
+            rawInstances = rawInstances,
+            startDate = startDate,
+            endDate = endDate,
+            zoneId = zoneId
+        )
     }
 
     fun observeCalendarChanges(): Flow<Unit> = callbackFlow {
