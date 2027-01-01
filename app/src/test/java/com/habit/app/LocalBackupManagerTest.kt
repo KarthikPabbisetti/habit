@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.habit.app.data.backup.HabitBackupData
 import com.habit.app.data.backup.LocalBackupManager
 import com.habit.app.data.db.AppDatabase
 import com.habit.app.data.db.ScheduledAlertLogEntity
@@ -37,6 +38,8 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.InputStream
+import java.time.LocalDate
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -654,5 +657,303 @@ class LocalBackupManagerTest {
         is String -> JSONObject.quote(value)
         is Number, is Boolean -> value.toString()
         else -> JSONObject.quote(value.toString())
+    }
+
+    @Test
+    fun parseAndImportRejectOutOfRangeDateEpochDayAndLeaveRoomUntouched() = runTest {
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { tempFolder.newFile("bad_date_prefs.preferences_pb") }
+        )
+        val prefsRepo = UserPreferencesRepository(dataStore)
+        val existingId = database.taskDao().insertTask(
+            TaskEntity(
+                title = "Existing Safe Task",
+                dateEpochDay = 20440L,
+                startMinuteOfDay = 480,
+                durationMinutes = 30,
+                createdAtMillis = 1L
+            )
+        )
+
+        val invalidEpochDays = listOf(
+            400_000_000_000L,
+            LocalDate.MAX.toEpochDay(),
+            Long.MIN_VALUE,
+            TaskValidator.MIN_EPOCH_DAY - 1L,
+            TaskValidator.MAX_EPOCH_DAY + 1L
+        )
+        for (badEpochDay in invalidEpochDays) {
+            val json = LocalBackupManager.serializeToJson(
+                preferences = UserPreferences(),
+                tasks = listOf(
+                    TaskWithDetails(
+                        task = TaskEntity(
+                            id = 1L,
+                            title = "Bad Date Task",
+                            dateEpochDay = badEpochDay,
+                            startMinuteOfDay = 540,
+                            recurrenceRule = "DAILY",
+                            recurrenceSeriesId = "bad-series",
+                            createdAtMillis = 1L
+                        ),
+                        subtasks = emptyList(),
+                        alerts = emptyList()
+                    )
+                )
+            )
+            val parseError = runCatching { LocalBackupManager.parseFromJson(json) }.exceptionOrNull()
+            assertTrue(
+                "Expected IllegalArgumentException in parseFromJson for $badEpochDay",
+                parseError is IllegalArgumentException
+            )
+
+            // Also verify direct importBackup rejects out-of-range dateEpochDay before touching Room.
+            val directBackup = HabitBackupData(
+                formatVersion = LocalBackupManager.FORMAT_VERSION,
+                exportedAtMillis = 100L,
+                preferences = UserPreferences(),
+                tasks = listOf(
+                    TaskWithDetails(
+                        task = TaskEntity(
+                            id = 1L,
+                            title = "Direct Bad Date",
+                            dateEpochDay = badEpochDay,
+                            startMinuteOfDay = 540,
+                            createdAtMillis = 2L
+                        ),
+                        subtasks = emptyList(),
+                        alerts = emptyList()
+                    )
+                )
+            )
+            val importError = runCatching {
+                LocalBackupManager.importBackup(
+                    backup = directBackup,
+                    database = database,
+                    userPreferencesRepository = prefsRepo
+                )
+            }.exceptionOrNull()
+            assertTrue(
+                "Expected IllegalArgumentException in importBackup for $badEpochDay",
+                importError is IllegalArgumentException
+            )
+        }
+
+        val remaining = database.taskDao().getAllTasksWithDetails()
+        assertEquals(1, remaining.size)
+        assertEquals(existingId, remaining.single().task.id)
+        assertEquals("Existing Safe Task", remaining.single().task.title)
+    }
+
+    @Test
+    fun parseRejectsNonIntegralDateEpochDayJsonValues() {
+        val badDateLiterals = listOf(
+            """"20441"""",
+            """"not-a-date"""",
+            "true",
+            "20441.5",
+            "{}",
+            "[]"
+        )
+        for (literal in badDateLiterals) {
+            val legacyJson = """
+                {
+                  "formatVersion": 1,
+                  "exportedAtMillis": 500,
+                  "preferences": {},
+                  "tasks": [
+                    {
+                      "title": "Malformed Date Type",
+                      "dateEpochDay": $literal,
+                      "startMinuteOfDay": 540,
+                      "durationMinutes": 30,
+                      "recurrenceRule": "ONCE"
+                    }
+                  ]
+                }
+            """.trimIndent()
+            val error = runCatching { LocalBackupManager.parseFromJson(legacyJson) }.exceptionOrNull()
+            assertTrue(
+                "Expected IllegalArgumentException for dateEpochDay=$literal, got $error",
+                error is IllegalArgumentException
+            )
+        }
+    }
+
+    @Test
+    fun readBoundedUtf8RejectsOversizedStreamWithoutExhaustingMemory() {
+        // Synthetic stream that would emit 100 MiB if read unboundedly.
+        var bytesEmitted = 0L
+        val oversizedStream = object : InputStream() {
+            private val limit = 100L * 1024L * 1024L
+            override fun read(): Int {
+                if (bytesEmitted >= limit) return -1
+                bytesEmitted++
+                return 'a'.code
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (bytesEmitted >= limit) return -1
+                val toWrite = minOf(len.toLong(), limit - bytesEmitted).toInt()
+                b.fill('a'.code.toByte(), off, off + toWrite)
+                bytesEmitted += toWrite
+                return toWrite
+            }
+        }
+
+        val error = runCatching {
+            LocalBackupManager.readBoundedUtf8(oversizedStream, maxBytes = LocalBackupManager.MAX_BACKUP_BYTES)
+        }.exceptionOrNull()
+        assertTrue(error is IllegalArgumentException)
+        // Must abort immediately once limit is crossed, well below 100 MiB.
+        assertTrue(bytesEmitted <= LocalBackupManager.MAX_BACKUP_BYTES + 16_384L)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun parseRejectsOversizedJsonPayload() {
+        val oversized = " ".repeat(LocalBackupManager.MAX_BACKUP_CHARS + 1)
+        LocalBackupManager.parseFromJson(oversized)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun parseRejectsDeeplyNestedJsonWithoutStackOverflow() {
+        val depth = 500
+        val deeplyNested = """{"a":""".repeat(depth) + "1" + "}".repeat(depth)
+        LocalBackupManager.parseFromJson(deeplyNested)
+    }
+
+    @Test
+    fun parseRejectsExcessiveSubtaskAndAlertCounts() {
+        val tooManySubtasks = JSONArray().apply {
+            repeat(LocalBackupManager.MAX_SUBTASKS_PER_TASK + 1) { idx ->
+                put(JSONObject().apply {
+                    put("taskId", 1L)
+                    put("title", "Sub $idx")
+                    put("isCompleted", false)
+                    put("sortOrder", idx)
+                })
+            }
+        }
+        val subtaskBackup = JSONObject().apply {
+            put("formatVersion", 1)
+            put("exportedAtMillis", 100L)
+            put("preferences", JSONObject())
+            put("tasks", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("id", 1L)
+                    put("title", "Task")
+                    put("subtasks", tooManySubtasks)
+                    put("alerts", JSONArray())
+                })
+            })
+        }
+        assertTrue(
+            runCatching { LocalBackupManager.parseFromJson(subtaskBackup.toString()) }
+                .exceptionOrNull() is IllegalArgumentException
+        )
+
+        val tooManyAlerts = JSONArray().apply {
+            repeat(LocalBackupManager.MAX_ALERTS_PER_TASK + 1) {
+                put(JSONObject().apply {
+                    put("taskId", 1L)
+                    put("triggerType", "AT_START")
+                    put("offsetMinutes", 0)
+                })
+            }
+        }
+        val alertBackup = JSONObject().apply {
+            put("formatVersion", 1)
+            put("exportedAtMillis", 100L)
+            put("preferences", JSONObject())
+            put("tasks", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("id", 1L)
+                    put("title", "Task")
+                    put("subtasks", JSONArray())
+                    put("alerts", tooManyAlerts)
+                })
+            })
+        }
+        assertTrue(
+            runCatching { LocalBackupManager.parseFromJson(alertBackup.toString()) }
+                .exceptionOrNull() is IllegalArgumentException
+        )
+    }
+
+    @Test
+    fun parseRejectsExcessiveTaskCount() {
+        val tasksArray = JSONArray().apply {
+            repeat(LocalBackupManager.MAX_TASKS + 1) {
+                put(JSONObject().put("title", "T"))
+            }
+        }
+        val backup = JSONObject().apply {
+            put("formatVersion", 1)
+            put("exportedAtMillis", 100L)
+            put("preferences", JSONObject())
+            put("tasks", tasksArray)
+        }
+        assertTrue(
+            runCatching { LocalBackupManager.parseFromJson(backup.toString()) }
+                .exceptionOrNull() is IllegalArgumentException
+        )
+    }
+
+    @Test
+    fun parseRejectsOversizedStringFields() {
+        val longTitleBackup = JSONObject().apply {
+            put("formatVersion", 1)
+            put("exportedAtMillis", 100L)
+            put("preferences", JSONObject())
+            put("tasks", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("title", "x".repeat(LocalBackupManager.MAX_TITLE_LENGTH + 1))
+                })
+            })
+        }
+        assertTrue(
+            runCatching { LocalBackupManager.parseFromJson(longTitleBackup.toString()) }
+                .exceptionOrNull() is IllegalArgumentException
+        )
+
+        val longNotesBackup = JSONObject().apply {
+            put("formatVersion", 1)
+            put("exportedAtMillis", 100L)
+            put("preferences", JSONObject())
+            put("tasks", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("title", "Valid")
+                    put("notes", "n".repeat(LocalBackupManager.MAX_NOTES_LENGTH + 1))
+                })
+            })
+        }
+        assertTrue(
+            runCatching { LocalBackupManager.parseFromJson(longNotesBackup.toString()) }
+                .exceptionOrNull() is IllegalArgumentException
+        )
+    }
+
+    @Test
+    fun streamingSha256MatchesExactCanonicalUtf8Digest() {
+        val payload = JSONObject().apply {
+            put("zKey", "hello \"world\" \n ✓")
+            put("aKey", JSONArray().apply {
+                put(1)
+                put(true)
+                put(JSONObject.NULL)
+                put(JSONObject().apply {
+                    put("b", 2)
+                    put("a", "nested")
+                })
+            })
+        }
+        val expectedCanonical =
+            """{"aKey":[1,true,null,{"a":"nested","b":2}],"zKey":"hello \"world\" \n ✓"}"""
+        val expectedDigest = MessageDigest.getInstance("SHA-256")
+            .digest(expectedCanonical.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+
+        assertEquals(expectedDigest, LocalBackupManager.computeCanonicalSha256(payload))
     }
 }
