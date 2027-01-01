@@ -69,6 +69,7 @@ object LocalBackupManager {
     )
 
     private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private const val HEX_CHARS = "0123456789abcdef"
 
     /**
      * Reads UTF-8 text from [inputStream] while enforcing a strict [maxBytes] cap so
@@ -99,8 +100,13 @@ object LocalBackupManager {
     fun computeCanonicalSha256(payload: JSONObject): String {
         val digest = MessageDigest.getInstance("SHA-256")
         updateCanonicalDigest(payload, digest, depth = 0)
-        return digest.digest().joinToString(separator = "") { byte ->
-            "%02x".format(byte.toInt() and 0xFF)
+        val hashBytes = digest.digest()
+        return buildString(hashBytes.size * 2) {
+            for (byte in hashBytes) {
+                val value = byte.toInt() and 0xFF
+                append(HEX_CHARS[value ushr 4])
+                append(HEX_CHARS[value and 0x0F])
+            }
         }
     }
 
@@ -119,11 +125,17 @@ object LocalBackupManager {
                     )
                 }
                 digest.update(OPEN_BRACE_BYTE)
-                val keys = value.keys().asSequence().toList().sorted()
-                keys.forEachIndexed { index, key ->
-                    if (index > 0) {
+                val keys = ArrayList<String>(value.length())
+                val keyIterator = value.keys()
+                while (keyIterator.hasNext()) {
+                    keys.add(keyIterator.next())
+                }
+                keys.sort()
+                for (i in keys.indices) {
+                    if (i > 0) {
                         digest.update(COMMA_BYTE)
                     }
+                    val key = keys[i]
                     digest.update(JSONObject.quote(key).toByteArray(Charsets.UTF_8))
                     digest.update(COLON_BYTE)
                     updateCanonicalDigest(value.get(key), digest, nextDepth)
@@ -138,7 +150,8 @@ object LocalBackupManager {
                     )
                 }
                 digest.update(OPEN_BRACKET_BYTE)
-                for (idx in 0 until value.length()) {
+                val length = value.length()
+                for (idx in 0 until length) {
                     if (idx > 0) {
                         digest.update(COMMA_BYTE)
                     }

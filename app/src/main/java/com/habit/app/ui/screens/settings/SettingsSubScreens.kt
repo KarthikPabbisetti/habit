@@ -70,6 +70,8 @@ import com.habit.app.ui.theme.HabitPalette
 import com.habit.app.ui.theme.HabitTheme
 import com.habit.app.ui.theme.contrastingForeground
 import com.habit.app.ui.theme.parseHexColor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -326,6 +328,14 @@ fun CustomisationSettingsScreen(
     }
 }
 
+internal suspend fun parseBackupFromJson(
+    json: String,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    parser: (String) -> HabitBackupData = LocalBackupManager::parseFromJson
+): HabitBackupData = withContext(dispatcher) {
+    parser(json)
+}
+
 @Composable
 fun AdvancedSettingsScreen(
     preferences: UserPreferences,
@@ -371,7 +381,7 @@ fun AdvancedSettingsScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             try {
-                val parsed = withContext(Dispatchers.IO) {
+                val json = withContext(Dispatchers.IO) {
                     val declaredSize = runCatching {
                         context.contentResolver.query(
                             uri,
@@ -394,12 +404,14 @@ fun AdvancedSettingsScreen(
                                 "${LocalBackupManager.MAX_BACKUP_BYTES / (1024 * 1024)} MB."
                         )
                     }
-                    val json = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
                         LocalBackupManager.readBoundedUtf8(stream)
                     } ?: throw IllegalStateException("Could not read selected file.")
-                    LocalBackupManager.parseFromJson(json)
                 }
+                val parsed = parseBackupFromJson(json)
                 pendingImport = parsed
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 statusIsError = true
                 statusMessage = e.message ?: "Invalid backup file."
