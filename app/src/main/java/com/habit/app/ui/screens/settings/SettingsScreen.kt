@@ -16,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Shield
@@ -47,6 +48,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.habit.app.data.alarm.NotificationChannels
 import com.habit.app.data.backup.HabitBackupData
+import com.habit.app.data.calendar.DeviceCalendarRepository
 import com.habit.app.data.db.ScheduledAlertLogEntity
 import com.habit.app.data.prefs.UserPreferences
 import com.habit.app.domain.TimeFormatting
@@ -66,6 +68,7 @@ private enum class SettingsSubRoute {
     SCHEDULED_INSPECTOR,
     CUSTOMISATION,
     ADVANCED,
+    CALENDAR,
     PRIVACY
 }
 
@@ -74,6 +77,7 @@ fun SettingsScreen(
     preferences: UserPreferences,
     pendingAlertLogs: List<ScheduledAlertLogEntity> = emptyList(),
     appVersionName: String = "1.0.0",
+    deviceCalendarRepository: DeviceCalendarRepository? = null,
     onUpdateWakeUpTime: (Int) -> Unit = {},
     onUpdateSleepTime: (Int) -> Unit = {},
     onUpdateThemeMode: (String) -> Unit = {},
@@ -86,6 +90,9 @@ fun SettingsScreen(
     onUpdateAllDayAlertMinute: (Int) -> Unit = {},
     onUpdateAlarmSnoozeMinutes: (Int) -> Unit = {},
     onUpdateWidgetTodayOnly: (Boolean) -> Unit = {},
+    onUpdateCalendarImportEnabled: (Boolean) -> Unit = {},
+    onUpdateSelectedCalendarIds: (Set<Long>) -> Unit = {},
+    onRefreshCalendarEvents: () -> Unit = {},
     onResetDurationPresets: () -> Unit = {},
     onExportBackupJson: suspend () -> String = { "" },
     onImportBackup: suspend (HabitBackupData) -> Unit = {},
@@ -95,16 +102,23 @@ fun SettingsScreen(
     val colors = HabitTheme.colors
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val resolvedCalendarRepo = remember(context, deviceCalendarRepository) {
+        deviceCalendarRepository ?: DeviceCalendarRepository(context)
+    }
     var activeAnchorPicker by remember { mutableStateOf<AnchorPickerType?>(null) }
     var subRoute by remember { mutableStateOf(SettingsSubRoute.ROOT) }
     var exactAlarmsAllowed by remember {
         mutableStateOf(NotificationChannels.canScheduleExactAlarms(context))
+    }
+    var hasCalendarPermission by remember {
+        mutableStateOf(resolvedCalendarRepo.hasReadPermission())
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 exactAlarmsAllowed = NotificationChannels.canScheduleExactAlarms(context)
+                hasCalendarPermission = resolvedCalendarRepo.hasReadPermission()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -179,6 +193,18 @@ fun SettingsScreen(
             return
         }
 
+        SettingsSubRoute.CALENDAR -> {
+            CalendarSettingsScreen(
+                preferences = preferences,
+                calendarRepository = resolvedCalendarRepo,
+                onUpdateCalendarImportEnabled = onUpdateCalendarImportEnabled,
+                onUpdateSelectedCalendarIds = onUpdateSelectedCalendarIds,
+                onRefreshCalendarEvents = onRefreshCalendarEvents,
+                onBack = { subRoute = SettingsSubRoute.ROOT }
+            )
+            return
+        }
+
         SettingsSubRoute.PRIVACY -> {
             PrivacyScreen(onBack = { subRoute = SettingsSubRoute.ROOT })
             return
@@ -245,6 +271,27 @@ fun SettingsScreen(
                     onClick = { subRoute = SettingsSubRoute.ADVANCED }
                 )
             }
+        }
+
+        // INTEGRATIONS section
+        SettingsSectionHeader(text = "INTEGRATIONS")
+        val calendarSubtitle = when {
+            !preferences.calendarImportEnabled -> "Off"
+            !hasCalendarPermission -> "Permission needed"
+            else -> "${preferences.selectedCalendarIds.size} selected"
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = colors.surfaceCard,
+            shape = RoundedCornerShape(22.dp)
+        ) {
+            SettingsActionRow(
+                icon = Icons.Rounded.CalendarMonth,
+                iconTint = HabitPalette.SleepSlate,
+                title = "Google / Device Calendar",
+                subtitle = calendarSubtitle,
+                onClick = { subRoute = SettingsSubRoute.CALENDAR }
+            )
         }
 
         // ABOUT section

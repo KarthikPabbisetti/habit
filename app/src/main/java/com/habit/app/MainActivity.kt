@@ -57,12 +57,15 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.habit.app.data.backup.LocalBackupManager
+import com.habit.app.data.calendar.DeviceCalendarRepository
 import com.habit.app.data.db.AppDatabase
 import com.habit.app.data.prefs.UserPreferences
 import com.habit.app.data.prefs.UserPreferencesRepository
 import com.habit.app.data.repo.TaskRepository
 import com.habit.app.domain.DurationPresets
+import com.habit.app.domain.ExternalCalendarEvent
 import com.habit.app.domain.RecurrenceEngine
+import com.habit.app.ui.components.CalendarEventActionSheet
 import com.habit.app.ui.components.RecurrenceScopeDialog
 import com.habit.app.ui.components.TaskActionSheet
 import com.habit.app.ui.screens.editor.ScheduleMode
@@ -160,6 +163,7 @@ class MainActivity : ComponentActivity() {
                             database = container.database,
                             taskRepository = container.taskRepository,
                             userPreferencesRepository = container.userPreferencesRepository,
+                            deviceCalendarRepository = container.deviceCalendarRepository,
                             onRequestAlarmSync = { container.requestAlarmSync() },
                             onCancelStaleAlarms = { codes ->
                                 container.alarmScheduler.cancelAlarms(codes)
@@ -210,6 +214,7 @@ fun HabitMainShell(
     database: AppDatabase,
     taskRepository: TaskRepository,
     userPreferencesRepository: UserPreferencesRepository,
+    deviceCalendarRepository: DeviceCalendarRepository,
     onRequestAlarmSync: () -> Unit,
     onCancelStaleAlarms: (List<Int>) -> Unit = {},
     onReconcileAlarmsNow: suspend () -> Unit = {},
@@ -225,7 +230,11 @@ fun HabitMainShell(
     val context = LocalContext.current
 
     val timelineViewModel: TimelineViewModel = viewModel(
-        factory = TimelineViewModel.Factory(taskRepository = taskRepository)
+        factory = TimelineViewModel.Factory(
+            taskRepository = taskRepository,
+            userPreferencesRepository = userPreferencesRepository,
+            deviceCalendarRepository = deviceCalendarRepository
+        )
     )
     val inboxViewModel: InboxViewModel = viewModel(
         factory = InboxViewModel.Factory(taskRepository = taskRepository)
@@ -239,6 +248,7 @@ fun HabitMainShell(
 
     var editorRequest by remember { mutableStateOf<TaskEditorLaunchRequest?>(null) }
     var actionTaskId by remember { mutableStateOf<Long?>(null) }
+    var activeCalendarEvent by remember { mutableStateOf<ExternalCalendarEvent?>(null) }
     var pendingRecurringDeleteTaskId by remember { mutableStateOf<Long?>(null) }
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -319,6 +329,7 @@ fun HabitMainShell(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 onRequestAlarmSync()
+                timelineViewModel.refreshCalendarEvents()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -434,6 +445,9 @@ fun HabitMainShell(
                     onTaskClick = { details ->
                         actionTaskId = details.task.id
                     },
+                    onCalendarEventClick = { event ->
+                        activeCalendarEvent = event
+                    },
                     defaultWindDownMinute = preferences.sleepMinuteOfDay,
                     defaultWakeUpMinute = preferences.wakeUpMinuteOfDay
                 )
@@ -442,6 +456,7 @@ fun HabitMainShell(
                 SettingsScreen(
                     preferences = preferences,
                     pendingAlertLogs = pendingAlertLogs,
+                    deviceCalendarRepository = deviceCalendarRepository,
                     onUpdateWakeUpTime = { newMinute ->
                         coroutineScope.launch {
                             userPreferencesRepository.setWakeUpMinuteOfDay(newMinute)
@@ -506,6 +521,21 @@ fun HabitMainShell(
                             userPreferencesRepository.setWidgetTodayOnly(enabled)
                             WidgetRefreshManager.requestCoalescedRefresh(context.applicationContext)
                         }
+                    },
+                    onUpdateCalendarImportEnabled = { enabled ->
+                        coroutineScope.launch {
+                            userPreferencesRepository.setCalendarImportEnabled(enabled)
+                            timelineViewModel.refreshCalendarEvents()
+                        }
+                    },
+                    onUpdateSelectedCalendarIds = { ids ->
+                        coroutineScope.launch {
+                            userPreferencesRepository.setSelectedCalendarIds(ids)
+                            timelineViewModel.refreshCalendarEvents()
+                        }
+                    },
+                    onRefreshCalendarEvents = {
+                        timelineViewModel.refreshCalendarEvents()
                     },
                     onResetDurationPresets = {
                         coroutineScope.launch {
@@ -580,6 +610,23 @@ fun HabitMainShell(
                 timelineViewModel.deleteTaskWithScope(deleteTargetId, scope)
             },
             onDismiss = { pendingRecurringDeleteTaskId = null }
+        )
+    }
+
+    val calendarEvent = activeCalendarEvent
+    if (calendarEvent != null) {
+        CalendarEventActionSheet(
+            event = calendarEvent,
+            onCalendarAppNotFound = {
+                coroutineScope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar(
+                        message = "No calendar app found on this device",
+                        duration = SnackbarDuration.Short
+                    )
+                }
+            },
+            onDismiss = { activeCalendarEvent = null }
         )
     }
 

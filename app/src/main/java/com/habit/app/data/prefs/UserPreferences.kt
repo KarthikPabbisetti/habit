@@ -20,10 +20,15 @@ data class UserPreferences(
     val allDayAlertEnabled: Boolean = true,
     val allDayAlertMinuteOfDay: Int = DEFAULT_ALL_DAY_ALERT_MINUTE,
     val alarmSnoozeMinutes: Int = DEFAULT_ALARM_SNOOZE_MINUTES,
-    val widgetTodayOnly: Boolean = true
+    val widgetTodayOnly: Boolean = true,
+    val calendarImportEnabled: Boolean = false,
+    val selectedCalendarIdsCsv: String = ""
 ) {
     val durationPresets: List<Int>
         get() = DurationPresets.parseCsv(durationPresetsCsv)
+
+    val selectedCalendarIds: Set<Long>
+        get() = parseCalendarIdsCsv(selectedCalendarIdsCsv)
 
     companion object {
         const val DEFAULT_WAKE_UP_MINUTE = 480 // 08:00 AM
@@ -35,5 +40,18 @@ data class UserPreferences(
         const val THEME_MODE_SYSTEM = "SYSTEM"
         const val THEME_MODE_LIGHT = "LIGHT"
         const val THEME_MODE_DARK = "DARK"
+
+        fun parseCalendarIdsCsv(csv: String): Set<Long> {
+            if (csv.isBlank()) return emptySet()
+            return csv.split(',')
+                .mapNotNull { token -> token.trim().toLongOrNull()?.takeIf { it >= 0L } }
+                .toCollection(linkedSetOf())
+        }
+
+        fun formatCalendarIdsCsv(ids: Set<Long>): String =
+            ids.filter { it >= 0L }
+                .distinct()
+                .sorted()
+                .joinToString(separator = ",")
     }
 }

@@ -3,8 +3,11 @@ package com.habit.app.ui.screens.timeline
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.habit.app.data.calendar.DeviceCalendarRepository
 import com.habit.app.data.db.TaskWithDetails
+import com.habit.app.data.prefs.UserPreferencesRepository
 import com.habit.app.data.repo.TaskRepository
+import com.habit.app.domain.ExternalCalendarEvent
 import com.habit.app.domain.RecurrenceEditScope
 import com.habit.app.domain.RecurrenceEngine
 import com.habit.app.domain.ShiftOffset
@@ -22,7 +25,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
@@ -38,6 +43,8 @@ data class TimelineUiState(
     val visibleWeekStart: LocalDate = LocalDate.now().with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY)),
     val currentMinuteOfDay: Int = LocalTime.now().let { it.hour * 60 + it.minute },
     val allDayTasks: List<TaskWithDetails> = emptyList(),
+    val allDayCalendarEvents: List<ExternalCalendarEvent> = emptyList(),
+    val calendarEventsForSelectedDate: List<ExternalCalendarEvent> = emptyList(),
     val items: List<TimelineItem> = emptyList(),
     val taskDotsByDate: Map<LocalDate, List<String>> = emptyMap(),
     val canShiftRemainingTasks: Boolean = false
@@ -72,7 +79,9 @@ sealed interface TimelineSnackbarEvent {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TimelineViewModel(
-    private val taskRepository: TaskRepository
+    private val taskRepository: TaskRepository,
+    private val userPreferencesRepository: UserPreferencesRepository? = null,
+    private val deviceCalendarRepository: DeviceCalendarRepository? = null
 ) : ViewModel() {
 
     private val initialToday: LocalDate = LocalDate.now()
@@ -80,6 +89,7 @@ class TimelineViewModel(
     private val _selectedDate = MutableStateFlow(initialToday)
     private val _visibleWeekStart = MutableStateFlow(startOfWeekSunday(initialToday))
     private val _currentMinuteOfDay = MutableStateFlow(currentMinuteNow())
+    private val _calendarRefreshTrigger = MutableStateFlow(0)
 
     private val _shiftSheetState = MutableStateFlow<ShiftSheetState?>(null)
     val shiftSheetState: StateFlow<ShiftSheetState?> = _shiftSheetState.asStateFlow()
@@ -101,28 +111,85 @@ class TimelineViewModel(
             dots.groupBy(
                 keySelector = { LocalDate.ofEpochDay(it.dateEpochDay) },
                 valueTransform = { it.colorHex }
-            ).mapValues { (_, hexes) -> hexes.take(4) }
+            )
         }
     }
+
+    private val calendarPrefsFlow: Flow<CalendarImportSelection> =
+        userPreferencesRepository?.preferencesFlow
+            ?.map { prefs ->
+                CalendarImportSelection(
+                    enabled = prefs.calendarImportEnabled,
+                    selectedIds = prefs.selectedCalendarIds
+                )
+            }
+            ?.distinctUntilChanged()
+            ?: flowOf(CalendarImportSelection(enabled = false, selectedIds = emptySet()))
+
+    private val calendarEventsByDate: Flow<Map<LocalDate, List<ExternalCalendarEvent>>> =
+        combine(
+            calendarPrefsFlow,
+            _visibleWeekStart,
+            _selectedDate,
+            _calendarRefreshTrigger
+        ) { selection, weekStart, selectedDate, _ ->
+            CalendarQueryKey(
+                selection = selection,
+                startDate = minOf(weekStart, selectedDate),
+                endDate = maxOf(weekStart.plusDays(6), selectedDate)
+            )
+        }.flatMapLatest { key ->
+            val repo = deviceCalendarRepository
+            if (repo == null || !key.selection.enabled || key.selection.selectedIds.isEmpty()) {
+                flowOf(emptyMap())
+            } else {
+                kotlinx.coroutines.flow.flow {
+                    emit(
+                        repo.getEventsForDateRange(
+                            startDate = key.startDate,
+                            endDate = key.endDate,
+                            selectedCalendarIds = key.selection.selectedIds
+                        )
+                    )
+                }
+            }
+        }
 
     val uiState: StateFlow<TimelineUiState> = combine(
         combine(_selectedDate, _today, _visibleWeekStart, _currentMinuteOfDay) { sel, tod, week, min ->
             ClockAndSelection(sel, tod, week, min)
         },
         dayTasks,
-        weekColorDots
-    ) { state, tasks, dots ->
+        weekColorDots,
+        calendarEventsByDate
+    ) { state, tasks, taskDots, calendarByDate ->
         latestDayTasks = tasks
         val selectedEpochDay = state.selectedDate.toEpochDay()
         val allDay = tasks.filter {
             it.task.dateEpochDay == selectedEpochDay && it.task.startMinuteOfDay == null
         }
+        val selectedCalendarEvents = calendarByDate[state.selectedDate].orEmpty()
+        val allDayCalendarEvents = selectedCalendarEvents.filter { it.isAllDay }
+        val timedCalendarEvents = selectedCalendarEvents.filter { !it.isAllDay }
+
         val items = TimelineBuilder.build(
             selectedDate = state.selectedDate,
             tasks = tasks,
             currentMinuteOfDay = state.currentMinuteOfDay,
-            today = state.today
+            today = state.today,
+            externalEvents = timedCalendarEvents
         )
+        val mergedDots = buildMap<LocalDate, List<String>> {
+            val allDates = taskDots.keys + calendarByDate.keys
+            allDates.forEach { date ->
+                val taskHexes = taskDots[date].orEmpty()
+                val calHexes = calendarByDate[date].orEmpty().map { it.colorHex }
+                val combined = (taskHexes + calHexes).take(4)
+                if (combined.isNotEmpty()) {
+                    put(date, combined)
+                }
+            }
+        }
         val canShift = state.selectedDate.isEqual(state.today) && tasks.any { details ->
             ShiftTasksPlanner.isEligibleForShift(
                 task = details.task,
@@ -136,8 +203,10 @@ class TimelineViewModel(
             visibleWeekStart = state.visibleWeekStart,
             currentMinuteOfDay = state.currentMinuteOfDay,
             allDayTasks = allDay,
+            allDayCalendarEvents = allDayCalendarEvents,
+            calendarEventsForSelectedDate = selectedCalendarEvents,
             items = items,
-            taskDotsByDate = dots,
+            taskDotsByDate = mergedDots,
             canShiftRemainingTasks = canShift
         )
     }.stateIn(
@@ -168,6 +237,25 @@ class TimelineViewModel(
                 delay(millisUntilNextMinute.coerceIn(1_000L, 60_050L))
             }
         }
+        if (deviceCalendarRepository != null && userPreferencesRepository != null) {
+            viewModelScope.launch {
+                combine(calendarPrefsFlow, _calendarRefreshTrigger) { selection, _ ->
+                    selection.enabled && deviceCalendarRepository.hasReadPermission()
+                }.distinctUntilChanged().flatMapLatest { shouldObserve ->
+                    if (shouldObserve) {
+                        deviceCalendarRepository.observeCalendarChanges()
+                    } else {
+                        flowOf()
+                    }
+                }.collect {
+                    _calendarRefreshTrigger.value += 1
+                }
+            }
+        }
+    }
+
+    fun refreshCalendarEvents() {
+        _calendarRefreshTrigger.value += 1
     }
 
     fun selectDate(date: LocalDate) {
@@ -367,6 +455,17 @@ class TimelineViewModel(
         }
     }
 
+    private data class CalendarImportSelection(
+        val enabled: Boolean,
+        val selectedIds: Set<Long>
+    )
+
+    private data class CalendarQueryKey(
+        val selection: CalendarImportSelection,
+        val startDate: LocalDate,
+        val endDate: LocalDate
+    )
+
     private data class ClockAndSelection(
         val selectedDate: LocalDate,
         val today: LocalDate,
@@ -375,12 +474,18 @@ class TimelineViewModel(
     )
 
     class Factory(
-        private val taskRepository: TaskRepository
+        private val taskRepository: TaskRepository,
+        private val userPreferencesRepository: UserPreferencesRepository? = null,
+        private val deviceCalendarRepository: DeviceCalendarRepository? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             if (modelClass.isAssignableFrom(TimelineViewModel::class.java)) {
-                return TimelineViewModel(taskRepository) as T
+                return TimelineViewModel(
+                    taskRepository = taskRepository,
+                    userPreferencesRepository = userPreferencesRepository,
+                    deviceCalendarRepository = deviceCalendarRepository
+                ) as T
             }
             throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
         }

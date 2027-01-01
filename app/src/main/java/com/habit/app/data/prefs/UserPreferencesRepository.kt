@@ -112,6 +112,21 @@ class UserPreferencesRepository(
         dataStore.edit { it[Keys.WIDGET_TODAY_ONLY] = enabled }
     }
 
+    suspend fun setCalendarImportEnabled(enabled: Boolean) {
+        dataStore.edit { it[Keys.CALENDAR_IMPORT_ENABLED] = enabled }
+    }
+
+    suspend fun setSelectedCalendarIds(ids: Set<Long>) {
+        val csv = UserPreferences.formatCalendarIdsCsv(ids)
+        dataStore.edit { prefs ->
+            if (csv.isEmpty()) {
+                prefs.remove(Keys.SELECTED_CALENDAR_IDS_CSV)
+            } else {
+                prefs[Keys.SELECTED_CALENDAR_IDS_CSV] = csv
+            }
+        }
+    }
+
     suspend fun getSeriesHighWaterEpochDays(): Map<String, Long> {
         val prefs = readPreferencesOnce()
         return decodeSeriesHighWaterMap(prefs[Keys.SERIES_HIGH_WATER_MAP])
@@ -270,7 +285,9 @@ class UserPreferencesRepository(
                 ?: UserPreferences.DEFAULT_ALL_DAY_ALERT_MINUTE,
             alarmSnoozeMinutes = (prefs[Keys.ALARM_SNOOZE_MINUTES]
                 ?: UserPreferences.DEFAULT_ALARM_SNOOZE_MINUTES).coerceIn(1, 120),
-            widgetTodayOnly = prefs[Keys.WIDGET_TODAY_ONLY] ?: true
+            widgetTodayOnly = prefs[Keys.WIDGET_TODAY_ONLY] ?: true,
+            calendarImportEnabled = prefs[Keys.CALENDAR_IMPORT_ENABLED] ?: false,
+            selectedCalendarIdsCsv = prefs[Keys.SELECTED_CALENDAR_IDS_CSV].orEmpty()
         )
     }
 
@@ -289,6 +306,8 @@ class UserPreferencesRepository(
         val ALL_DAY_ALERT_MINUTE_OF_DAY = intPreferencesKey("all_day_alert_minute_of_day")
         val ALARM_SNOOZE_MINUTES = intPreferencesKey("alarm_snooze_minutes")
         val WIDGET_TODAY_ONLY = booleanPreferencesKey("widget_today_only")
+        val CALENDAR_IMPORT_ENABLED = booleanPreferencesKey("calendar_import_enabled")
+        val SELECTED_CALENDAR_IDS_CSV = stringPreferencesKey("selected_calendar_ids_csv")
         val SERIES_HIGH_WATER_MAP = stringPreferencesKey("series_high_water_map")
         val SNOOZE_ALARM_SOUND_MAP = stringPreferencesKey("snooze_alarm_sound_map")
     }

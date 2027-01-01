@@ -4,7 +4,8 @@
 - App Name: `Habit` | Package: `com.habit.app` | Min SDK: 26 | JDK: 17.
 - 100% offline Android app. ZERO internet permission, ZERO analytics, ZERO ads, ZERO accounts, ZERO paywalls.
 - Every Pro feature from Structured (Recurrence, Multiple Alerts, All-Day Alerts, Custom Colors, Default Alerts) is unlocked and free.
-- Permanently excluded: AI tab, Energy Monitor, Share/Waitlist, Google Calendar sync, Cloud sync, Social/Blog links.
+- Permanently excluded: AI tab, Energy Monitor, Share/Waitlist, Cloud sync, Social/Blog links.
+- Optional read-only Calendar Import: reads local and system-synced calendars (Google Calendar, Outlook, local phone calendars) directly from Android's `CalendarContract` provider using `READ_CALENDAR`, requested only when the user enables Calendar Import in Settings. ZERO `INTERNET` or `WRITE_CALENDAR` permission.
 - Tech Stack: Kotlin, Jetpack Compose (Material 3), Navigation Compose, Room 2.8.5 (KSP, NOT Room 3.0), DataStore Preferences, AlarmManager (rolling 48-hour alert scheduling window), WorkManager.
 - UI Invariant: Every sticky bottom button, FAB, and ModalBottomSheet MUST apply `Modifier.navigationBarsPadding()` and `Modifier.imePadding()` so nothing collides with Android's 3-button navigation bar.
 - Database Invariant: Room Schema v1 below is LOCKED. Do not add, rename, or drop columns/tables without explicit permission.
@@ -74,3 +75,5 @@ Database: `AppDatabase` (`version = 1`, `exportSchema = true`)
 - `defaultAlertBeforeMinutes: Int?` (default `null`, e.g., `15`)
 - `allDayAlertEnabled: Boolean` (default `true`)
 - `allDayAlertMinuteOfDay: Int` (default `540` = 09:00 AM)
+- `calendarImportEnabled: Boolean` (default `false`)
+- `selectedCalendarIdsCsv: String` (default `""`)

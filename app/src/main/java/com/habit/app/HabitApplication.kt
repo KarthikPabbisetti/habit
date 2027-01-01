@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.work.Configuration
 import com.habit.app.data.alarm.NotificationChannels
 import com.habit.app.data.alarm.TaskAlarmScheduler
+import com.habit.app.data.calendar.DeviceCalendarRepository
 import com.habit.app.data.db.AppDatabase
 import com.habit.app.data.prefs.UserPreferencesRepository
 import com.habit.app.data.repo.TaskRepository
@@ -24,6 +25,10 @@ class AppContainer(context: Context) {
 
     val userPreferencesRepository: UserPreferencesRepository by lazy {
         UserPreferencesRepository(appContext)
+    }
+
+    val deviceCalendarRepository: DeviceCalendarRepository by lazy {
+        DeviceCalendarRepository(appContext)
     }
 
     val alarmScheduler: TaskAlarmScheduler by lazy {

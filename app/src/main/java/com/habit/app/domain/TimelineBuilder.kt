@@ -30,6 +30,17 @@ sealed interface TimelineItem {
         val overlapGroupSize: Int = 1
     ) : TimelineItem
 
+    data class CalendarEventItem(
+        val event: ExternalCalendarEvent,
+        override val startMinute: Int,
+        override val endMinute: Int,
+        val isActiveNow: Boolean,
+        val isElapsed: Boolean,
+        val isUpcoming: Boolean,
+        val overlapGroupId: Int? = null,
+        val overlapGroupSize: Int = 1
+    ) : TimelineItem
+
     data class FreeGapItem(
         override val startMinute: Int,
         override val endMinute: Int,
@@ -41,24 +52,47 @@ sealed interface TimelineItem {
 }
 
 /**
- * Pure builder converting `[selectedDate - 1, selectedDate]` scheduled tasks into ordered
- * timeline rows, overnight `-1`/`+1` projections, overlap groups, and free-time gaps.
+ * Pure builder converting `[selectedDate - 1, selectedDate]` scheduled tasks (and optional
+ * read-only external calendar events) into ordered timeline rows, overnight `-1`/`+1` projections,
+ * overlap groups, and free-time gaps.
  */
 object TimelineBuilder {
     const val SHORT_GAP_MIN_MINUTES = 5
     const val LONG_GAP_MIN_MINUTES = 30
 
-    private data class ProjectedTask(
-        val details: TaskWithDetails,
-        val startMinute: Int,
-        val endMinute: Int,
-        val overnightBadge: OvernightBadge
-    )
+    private sealed interface ProjectedEntry {
+        val startMinute: Int
+        val endMinute: Int
+        val sortPriority: Int
+        val sortTimestamp: Long
+        val sortId: Long
 
-    private data class MergedTaskCluster(
+        data class TaskEntry(
+            val details: TaskWithDetails,
+            override val startMinute: Int,
+            override val endMinute: Int,
+            val overnightBadge: OvernightBadge
+        ) : ProjectedEntry {
+            override val sortPriority: Int = 0
+            override val sortTimestamp: Long = details.task.createdAtMillis
+            override val sortId: Long = details.task.id
+        }
+
+        data class CalendarEntry(
+            val event: ExternalCalendarEvent,
+            override val startMinute: Int,
+            override val endMinute: Int
+        ) : ProjectedEntry {
+            override val sortPriority: Int = 1
+            override val sortTimestamp: Long = event.beginMillis
+            override val sortId: Long = event.eventId
+        }
+    }
+
+    private data class MergedCluster(
         val startMinute: Int,
         val endMinute: Int,
-        val tasks: List<ProjectedTask>
+        val entries: List<ProjectedEntry>
     )
 
     /**
@@ -91,11 +125,13 @@ object TimelineBuilder {
         return merged
     }
 
+    @JvmOverloads
     fun build(
         selectedDate: LocalDate,
         tasks: List<TaskWithDetails>,
         currentMinuteOfDay: Int,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = LocalDate.now(),
+        externalEvents: List<ExternalCalendarEvent> = emptyList()
     ): List<TimelineItem> {
         val selectedEpochDay = selectedDate.toEpochDay()
         val previousEpochDay = selectedEpochDay - 1L
@@ -117,7 +153,7 @@ object TimelineBuilder {
             when (taskDate) {
                 selectedEpochDay -> {
                     val spansNextDay = rawEnd > TimeFormatting.MINUTES_PER_DAY
-                    ProjectedTask(
+                    ProjectedEntry.TaskEntry(
                         details = details,
                         startMinute = safeStart,
                         endMinute = rawEnd.coerceAtMost(TimeFormatting.MINUTES_PER_DAY),
@@ -135,7 +171,7 @@ object TimelineBuilder {
                     } else {
                         val spilloverEnd = (rawEnd - TimeFormatting.MINUTES_PER_DAY)
                             .coerceIn(1, TimeFormatting.MINUTES_PER_DAY)
-                        ProjectedTask(
+                        ProjectedEntry.TaskEntry(
                             details = details,
                             startMinute = 0,
                             endMinute = spilloverEnd,
@@ -146,51 +182,70 @@ object TimelineBuilder {
 
                 else -> null
             }
-        }.sortedWith(
-            compareBy<ProjectedTask>(
+        }
+
+        val projectedCalendarEvents = externalEvents.mapNotNull { event ->
+            if (event.isAllDay || event.dateEpochDay != selectedEpochDay) return@mapNotNull null
+            val rawStart = event.startMinuteOfDay ?: return@mapNotNull null
+            val safeStart = rawStart.coerceIn(
+                TaskValidator.MIN_START_MINUTE,
+                TaskValidator.MAX_START_MINUTE
+            )
+            val safeEnd = (safeStart + event.durationMinutes.coerceAtLeast(1))
+                .coerceAtMost(TimeFormatting.MINUTES_PER_DAY)
+            ProjectedEntry.CalendarEntry(
+                event = event,
+                startMinute = safeStart,
+                endMinute = safeEnd
+            )
+        }
+
+        val projectedEntries = (projectedTasks + projectedCalendarEvents).sortedWith(
+            compareBy<ProjectedEntry>(
                 { it.startMinute },
-                { it.details.task.createdAtMillis },
-                { it.details.task.id }
+                { it.sortPriority },
+                { it.sortTimestamp },
+                { it.sortId }
             )
         )
 
-        if (projectedTasks.isEmpty()) {
+        if (projectedEntries.isEmpty()) {
             return emptyList()
         }
 
         // Step 1: Merge strictly overlapping intervals into occupied clusters BEFORE computing gaps.
-        val clusters = mutableListOf<MergedTaskCluster>()
-        var activeStart = projectedTasks.first().startMinute
-        var activeEnd = projectedTasks.first().endMinute
-        var activeTasks = mutableListOf(projectedTasks.first())
+        val clusters = mutableListOf<MergedCluster>()
+        var activeStart = projectedEntries.first().startMinute
+        var activeEnd = projectedEntries.first().endMinute
+        var activeEntries = mutableListOf(projectedEntries.first())
 
-        for (i in 1 until projectedTasks.size) {
-            val projected = projectedTasks[i]
+        for (i in 1 until projectedEntries.size) {
+            val projected = projectedEntries[i]
             if (projected.startMinute < activeEnd) {
                 activeEnd = maxOf(activeEnd, projected.endMinute)
-                activeTasks.add(projected)
+                activeEntries.add(projected)
             } else {
                 clusters.add(
-                    MergedTaskCluster(
+                    MergedCluster(
                         startMinute = activeStart,
                         endMinute = activeEnd,
-                        tasks = activeTasks
+                        entries = activeEntries
                     )
                 )
                 activeStart = projected.startMinute
                 activeEnd = projected.endMinute
-                activeTasks = mutableListOf(projected)
+                activeEntries = mutableListOf(projected)
             }
         }
         clusters.add(
-            MergedTaskCluster(
+            MergedCluster(
                 startMinute = activeStart,
                 endMinute = activeEnd,
-                tasks = activeTasks
+                entries = activeEntries
             )
         )
 
-        // Step 2: Emit free-time gaps solely between merged occupied clusters, then emit every task.
+        // Step 2: Emit free-time gaps solely between merged occupied clusters, then emit every item.
         val isPastDay = selectedDate.isBefore(today)
         val isFutureDay = selectedDate.isAfter(today)
         val result = mutableListOf<TimelineItem>()
@@ -226,11 +281,11 @@ object TimelineBuilder {
                 }
             }
 
-            val isOverlappingCluster = cluster.tasks.size > 1
+            val isOverlappingCluster = cluster.entries.size > 1
             val groupId = if (isOverlappingCluster) nextOverlapGroupId++ else null
-            val groupSize = cluster.tasks.size
+            val groupSize = cluster.entries.size
 
-            for (projected in cluster.tasks) {
+            for (projected in cluster.entries) {
                 val isActiveNow = !isPastDay && !isFutureDay &&
                     currentMinuteOfDay in projected.startMinute until projected.endMinute
                 val isElapsed = when {
@@ -244,19 +299,38 @@ object TimelineBuilder {
                     else -> projected.startMinute > currentMinuteOfDay
                 }
 
-                result.add(
-                    TimelineItem.TaskItem(
-                        details = projected.details,
-                        startMinute = projected.startMinute,
-                        endMinute = projected.endMinute,
-                        isActiveNow = isActiveNow,
-                        isElapsed = isElapsed,
-                        isUpcoming = isUpcoming,
-                        overnightBadge = projected.overnightBadge,
-                        overlapGroupId = groupId,
-                        overlapGroupSize = groupSize
-                    )
-                )
+                when (projected) {
+                    is ProjectedEntry.TaskEntry -> {
+                        result.add(
+                            TimelineItem.TaskItem(
+                                details = projected.details,
+                                startMinute = projected.startMinute,
+                                endMinute = projected.endMinute,
+                                isActiveNow = isActiveNow,
+                                isElapsed = isElapsed,
+                                isUpcoming = isUpcoming,
+                                overnightBadge = projected.overnightBadge,
+                                overlapGroupId = groupId,
+                                overlapGroupSize = groupSize
+                            )
+                        )
+                    }
+
+                    is ProjectedEntry.CalendarEntry -> {
+                        result.add(
+                            TimelineItem.CalendarEventItem(
+                                event = projected.event,
+                                startMinute = projected.startMinute,
+                                endMinute = projected.endMinute,
+                                isActiveNow = isActiveNow,
+                                isElapsed = isElapsed,
+                                isUpcoming = isUpcoming,
+                                overlapGroupId = groupId,
+                                overlapGroupSize = groupSize
+                            )
+                        )
+                    }
+                }
             }
 
             previousClusterEnd = cluster.endMinute
@@ -268,14 +342,16 @@ object TimelineBuilder {
     /**
      * Finds the next open start minute on [selectedDate] that can fit [desiredDurationMinutes].
      * Prefers free gaps emitted by [build] at or after the earliest allowed minute, then
-     * falls back to the end of the last scheduled task (or 09:00 / snapped current time).
+     * falls back to the end of the last scheduled block (or 09:00 / snapped current time).
      */
+    @JvmOverloads
     fun findNextOpenSlot(
         selectedDate: LocalDate,
         tasks: List<TaskWithDetails>,
         currentMinuteOfDay: Int,
         desiredDurationMinutes: Int = 30,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = LocalDate.now(),
+        externalEvents: List<ExternalCalendarEvent> = emptyList()
     ): Int {
         val safeDuration = desiredDurationMinutes.coerceIn(
             TaskValidator.MIN_DURATION_MINUTES,
@@ -292,14 +368,15 @@ object TimelineBuilder {
             selectedDate = selectedDate,
             tasks = tasks,
             currentMinuteOfDay = currentMinuteOfDay,
-            today = today
+            today = today,
+            externalEvents = externalEvents
         )
         if (items.isEmpty()) {
             return earliestAllowed.coerceIn(0, 1425)
         }
 
-        val taskItems = items.filterIsInstance<TimelineItem.TaskItem>()
-        val firstStart = taskItems.firstOrNull()?.startMinute ?: earliestAllowed
+        val occupiedItems = items.filter { it !is TimelineItem.FreeGapItem }
+        val firstStart = occupiedItems.firstOrNull()?.startMinute ?: earliestAllowed
         if (earliestAllowed + safeDuration <= firstStart) {
             return earliestAllowed.coerceIn(0, 1425)
         }
@@ -318,7 +395,7 @@ object TimelineBuilder {
             }
         }
 
-        val maxEnd = taskItems.maxOfOrNull { it.endMinute } ?: earliestAllowed
+        val maxEnd = occupiedItems.maxOfOrNull { it.endMinute } ?: earliestAllowed
         return TimeFormatting.snapToNearest15Minutes(
             if (isToday) maxOf(maxEnd, currentMinuteOfDay) else maxEnd
         ).coerceIn(0, 1425)
