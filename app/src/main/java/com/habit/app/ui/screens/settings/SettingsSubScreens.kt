@@ -69,6 +69,8 @@ import com.habit.app.ui.theme.HabitPalette
 import com.habit.app.ui.theme.HabitTheme
 import com.habit.app.ui.theme.contrastingForeground
 import com.habit.app.ui.theme.parseHexColor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -325,6 +327,14 @@ fun CustomisationSettingsScreen(
     }
 }
 
+internal suspend fun parseBackupFromJson(
+    json: String,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    parser: (String) -> HabitBackupData = LocalBackupManager::parseFromJson
+): HabitBackupData = withContext(dispatcher) {
+    parser(json)
+}
+
 @Composable
 fun AdvancedSettingsScreen(
     preferences: UserPreferences,
@@ -375,8 +385,10 @@ fun AdvancedSettingsScreen(
                         stream.bufferedReader(Charsets.UTF_8).readText()
                     } ?: throw IllegalStateException("Could not read selected file.")
                 }
-                val parsed = LocalBackupManager.parseFromJson(json)
+                val parsed = parseBackupFromJson(json)
                 pendingImport = parsed
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 statusIsError = true
                 statusMessage = e.message ?: "Invalid backup file."

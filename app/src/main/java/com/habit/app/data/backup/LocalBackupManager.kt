@@ -44,32 +44,60 @@ object LocalBackupManager {
     )
 
     private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private const val HEX_CHARS = "0123456789abcdef"
 
     fun computeCanonicalSha256(payload: JSONObject): String {
         val canonical = canonicalizeJson(payload)
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(canonical.toByteArray(Charsets.UTF_8))
-        return digest.joinToString(separator = "") { byte ->
-            "%02x".format(byte.toInt() and 0xFF)
+        return buildString(digest.size * 2) {
+            for (byte in digest) {
+                val value = byte.toInt() and 0xFF
+                append(HEX_CHARS[value ushr 4])
+                append(HEX_CHARS[value and 0x0F])
+            }
         }
     }
 
-    private fun canonicalizeJson(value: Any?): String = when (value) {
-        null, JSONObject.NULL -> "null"
-        is JSONObject -> {
-            val keys = value.keys().asSequence().toList().sorted()
-            keys.joinToString(prefix = "{", postfix = "}", separator = ",") { key ->
-                "${JSONObject.quote(key)}:${canonicalizeJson(value.get(key))}"
+    private fun canonicalizeJson(value: Any?): String {
+        val out = StringBuilder(256)
+        appendCanonicalJson(value, out)
+        return out.toString()
+    }
+
+    private fun appendCanonicalJson(value: Any?, out: StringBuilder) {
+        when (value) {
+            null, JSONObject.NULL -> out.append("null")
+            is JSONObject -> {
+                out.append('{')
+                val keys = ArrayList<String>(value.length())
+                val keyIterator = value.keys()
+                while (keyIterator.hasNext()) {
+                    keys.add(keyIterator.next())
+                }
+                keys.sort()
+                for (i in keys.indices) {
+                    if (i > 0) out.append(',')
+                    val key = keys[i]
+                    out.append(JSONObject.quote(key))
+                    out.append(':')
+                    appendCanonicalJson(value.get(key), out)
+                }
+                out.append('}')
             }
-        }
-        is JSONArray -> {
-            (0 until value.length()).joinToString(prefix = "[", postfix = "]", separator = ",") { idx ->
-                canonicalizeJson(value.get(idx))
+            is JSONArray -> {
+                out.append('[')
+                val length = value.length()
+                for (i in 0 until length) {
+                    if (i > 0) out.append(',')
+                    appendCanonicalJson(value.get(i), out)
+                }
+                out.append(']')
             }
+            is String -> out.append(JSONObject.quote(value))
+            is Number, is Boolean -> out.append(value.toString())
+            else -> out.append(JSONObject.quote(value.toString()))
         }
-        is String -> JSONObject.quote(value)
-        is Number, is Boolean -> value.toString()
-        else -> JSONObject.quote(value.toString())
     }
 
     private fun buildPayloadObject(

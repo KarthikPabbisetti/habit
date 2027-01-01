@@ -14,12 +14,20 @@ import com.habit.app.data.db.TaskWithDetails
 import com.habit.app.data.prefs.UserPreferences
 import com.habit.app.data.prefs.UserPreferencesRepository
 import com.habit.app.domain.TaskValidator
+import com.habit.app.ui.screens.settings.parseBackupFromJson
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.concurrent.Executors
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -418,5 +426,233 @@ class LocalBackupManagerTest {
         assertTrue(prefsRepo.getSnoozeAlarmSoundMap().isEmpty())
         assertEquals(listOf(4242), canceledCodes)
         assertTrue(reconciled)
+    }
+
+    @Test
+    fun computeCanonicalSha256MatchesReferenceCanonicalizerAcrossAllJsonTypes() {
+        val nestedPayload = JSONObject().apply {
+            put("z_key", "escaped \"quotes\" \\ backslash \n newline \t tab / slash \u2603")
+            put("a_null", JSONObject.NULL)
+            put("m_bool_true", true)
+            put("b_bool_false", false)
+            put("int_val", -42)
+            put("long_val", 9_876_543_210L)
+            put("double_val", 3.14159)
+            put("empty_obj", JSONObject())
+            put("empty_arr", JSONArray())
+            put(
+                "nested_obj",
+                JSONObject().apply {
+                    put("beta", 2)
+                    put("alpha", 1)
+                    put(
+                        "deep_arr",
+                        JSONArray().apply {
+                            put(JSONObject.NULL)
+                            put(true)
+                            put("text with \"quotes\"")
+                            put(JSONObject().apply { put("k2", "v2"); put("k1", "v1") })
+                            put(JSONArray().apply { put(1); put(2); put(3) })
+                        }
+                    )
+                }
+            )
+        }
+
+        val expectedDigest = referenceComputeCanonicalSha256(nestedPayload)
+        val actualDigest = LocalBackupManager.computeCanonicalSha256(nestedPayload)
+        assertEquals(expectedDigest, actualDigest)
+
+        // Key-order invariance check: reversed insertion order must yield the exact same digest.
+        val reorderedPayload = JSONObject().apply {
+            put(
+                "nested_obj",
+                JSONObject().apply {
+                    put(
+                        "deep_arr",
+                        JSONArray().apply {
+                            put(JSONObject.NULL)
+                            put(true)
+                            put("text with \"quotes\"")
+                            put(JSONObject().apply { put("k1", "v1"); put("k2", "v2") })
+                            put(JSONArray().apply { put(1); put(2); put(3) })
+                        }
+                    )
+                    put("alpha", 1)
+                    put("beta", 2)
+                }
+            )
+            put("empty_arr", JSONArray())
+            put("empty_obj", JSONObject())
+            put("double_val", 3.14159)
+            put("long_val", 9_876_543_210L)
+            put("int_val", -42)
+            put("b_bool_false", false)
+            put("m_bool_true", true)
+            put("a_null", JSONObject.NULL)
+            put("z_key", "escaped \"quotes\" \\ backslash \n newline \t tab / slash \u2603")
+        }
+        assertEquals(expectedDigest, LocalBackupManager.computeCanonicalSha256(reorderedPayload))
+    }
+
+    @Test
+    fun largeBackupRoundTripMatchesReferenceSha256AndPreservesAllTasks() {
+        val prefs = UserPreferences(
+            onboardingCompleted = true,
+            wakeUpMinuteOfDay = 420,
+            sleepMinuteOfDay = 1380,
+            accentColorHex = "#1A8B64",
+            themeMode = UserPreferences.THEME_MODE_DARK,
+            durationPresetsCsv = "15,30,45,60",
+            defaultAlertsEnabled = true,
+            defaultAlertStart = true,
+            defaultAlertEnd = false,
+            defaultAlertBeforeMinutes = 10,
+            allDayAlertEnabled = true,
+            allDayAlertMinuteOfDay = 540
+        )
+        val tasks = (1..1000).map { i ->
+            TaskWithDetails(
+                task = TaskEntity(
+                    id = i.toLong(),
+                    title = "Task #$i \"quoted\" \\ item",
+                    iconKey = "study",
+                    colorHex = "#2E5278",
+                    dateEpochDay = 20440L + (i % 365),
+                    startMinuteOfDay = (480 + (i * 7)) % 1440,
+                    durationMinutes = 30,
+                    isCompleted = (i % 2 == 0),
+                    notes = "Line 1\nLine 2 for task $i",
+                    recurrenceRule = "ONCE",
+                    recurrenceSeriesId = null,
+                    isSystemAnchor = false,
+                    createdAtMillis = 100_000L + i
+                ),
+                subtasks = listOf(
+                    SubtaskEntity(taskId = i.toLong(), title = "Sub A $i", isCompleted = true, sortOrder = 0),
+                    SubtaskEntity(taskId = i.toLong(), title = "Sub B $i", isCompleted = false, sortOrder = 1)
+                ),
+                alerts = listOf(
+                    TaskAlertEntity(
+                        taskId = i.toLong(),
+                        triggerType = "BEFORE_START",
+                        offsetMinutes = 15,
+                        useAlarmSound = (i % 3 == 0)
+                    )
+                )
+            )
+        }
+
+        val json = LocalBackupManager.serializeToJson(prefs, tasks, exportedAtMillis = 123_456_789L)
+        val root = JSONObject(json)
+        val payloadWithoutChecksum = JSONObject().apply {
+            put(LocalBackupManager.FIELD_FORMAT_VERSION, root.getInt(LocalBackupManager.FIELD_FORMAT_VERSION))
+            put(LocalBackupManager.FIELD_SCHEMA_VERSION, root.getInt(LocalBackupManager.FIELD_SCHEMA_VERSION))
+            put(LocalBackupManager.FIELD_EXPORTED_AT_MILLIS, root.getLong(LocalBackupManager.FIELD_EXPORTED_AT_MILLIS))
+            put(LocalBackupManager.FIELD_PREFERENCES, root.getJSONObject(LocalBackupManager.FIELD_PREFERENCES))
+            put(LocalBackupManager.FIELD_TASKS, root.getJSONArray(LocalBackupManager.FIELD_TASKS))
+        }
+
+        val referenceChecksum = referenceComputeCanonicalSha256(payloadWithoutChecksum)
+        val streamingChecksum = LocalBackupManager.computeCanonicalSha256(payloadWithoutChecksum)
+        assertEquals(referenceChecksum, streamingChecksum)
+        assertEquals(referenceChecksum, root.getString(LocalBackupManager.FIELD_CHECKSUM))
+
+        val parsed = LocalBackupManager.parseFromJson(json)
+        assertEquals(1000, parsed.tasks.size)
+        assertEquals(prefs, parsed.preferences)
+        assertEquals(referenceChecksum, parsed.sha256PayloadChecksum)
+        assertEquals("Task #1 \"quoted\" \\ item", parsed.tasks.first().task.title)
+        assertEquals("Task #1000 \"quoted\" \\ item", parsed.tasks.last().task.title)
+        assertEquals(2, parsed.tasks.last().subtasks.size)
+        assertEquals(1, parsed.tasks.last().alerts.size)
+    }
+
+    @Test
+    fun parseBackupFromJsonRunsOffCallingMainThreadAndPropagatesCancellation() {
+        val json = LocalBackupManager.serializeToJson(
+            preferences = UserPreferences(),
+            tasks = listOf(
+                TaskWithDetails(
+                    task = TaskEntity(id = 1L, title = "Background Parsed", createdAtMillis = 42L),
+                    subtasks = emptyList(),
+                    alerts = emptyList()
+                )
+            ),
+            exportedAtMillis = 777L
+        )
+
+        val simulatedMainExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "simulated-main-thread")
+        }
+        val simulatedMainDispatcher = simulatedMainExecutor.asCoroutineDispatcher()
+        try {
+            runBlocking(simulatedMainDispatcher) {
+                val callerThread = Thread.currentThread()
+                val callerThreadName = callerThread.name
+                var parserThreadId: Long? = null
+                var parserThreadName: String? = null
+
+                val parsed = parseBackupFromJson(json) { input ->
+                    val current = Thread.currentThread()
+                    parserThreadId = current.id
+                    parserThreadName = current.name
+                    LocalBackupManager.parseFromJson(input)
+                }
+
+                assertTrue(
+                    "Expected caller on simulated-main-thread, got $callerThreadName",
+                    callerThreadName.startsWith("simulated-main-thread")
+                )
+                assertNotNull(parserThreadName)
+                assertNotEquals(callerThread.id, parserThreadId)
+                assertTrue(
+                    "Expected parser to run on DefaultDispatcher, got $parserThreadName",
+                    parserThreadName!!.contains("DefaultDispatcher")
+                )
+                assertEquals(1, parsed.tasks.size)
+                assertEquals("Background Parsed", parsed.tasks.single().task.title)
+
+                var cancellationPropagated = false
+                try {
+                    parseBackupFromJson(json) {
+                        throw CancellationException("Screen left during parse")
+                    }
+                } catch (_: CancellationException) {
+                    cancellationPropagated = true
+                }
+                assertTrue(cancellationPropagated)
+            }
+        } finally {
+            simulatedMainDispatcher.close()
+            simulatedMainExecutor.shutdownNow()
+        }
+    }
+
+    private fun referenceComputeCanonicalSha256(payload: JSONObject): String {
+        val canonical = referenceCanonicalizeJson(payload)
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(canonical.toByteArray(Charsets.UTF_8))
+        return digest.joinToString(separator = "") { byte ->
+            "%02x".format(byte.toInt() and 0xFF)
+        }
+    }
+
+    private fun referenceCanonicalizeJson(value: Any?): String = when (value) {
+        null, JSONObject.NULL -> "null"
+        is JSONObject -> {
+            val keys = value.keys().asSequence().toList().sorted()
+            keys.joinToString(prefix = "{", postfix = "}", separator = ",") { key ->
+                "${JSONObject.quote(key)}:${referenceCanonicalizeJson(value.get(key))}"
+            }
+        }
+        is JSONArray -> {
+            (0 until value.length()).joinToString(prefix = "[", postfix = "]", separator = ",") { idx ->
+                referenceCanonicalizeJson(value.get(idx))
+            }
+        }
+        is String -> JSONObject.quote(value)
+        is Number, is Boolean -> value.toString()
+        else -> JSONObject.quote(value.toString())
     }
 }
