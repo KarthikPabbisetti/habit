@@ -688,4 +688,276 @@ class AppDatabaseAndRepoTest {
         assertEquals(500, txRepo.getTaskWithDetails(otherTaskId)!!.task.startMinuteOfDay)
         assertEquals(day1, txRepo.getTaskWithDetails(seriesDay1Id)!!.task.dateEpochDay)
     }
+
+    @Test
+    fun batchedMaterializeRecurringProducesIdenticalInstancesWithZeroDuplicatesAndClonesTemplates() = runTest {
+        val tempFile = java.io.File.createTempFile("batch_recurrence_prefs", ".preferences_pb")
+        tempFile.deleteOnExit()
+        val dataStore = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { tempFile }
+        )
+        val prefsRepo = com.habit.app.data.prefs.UserPreferencesRepository(dataStore)
+        val txRepo = TaskRepository(
+            taskDao = database.taskDao(),
+            alertLogDao = database.scheduledAlertLogDao(),
+            database = database,
+            userPreferencesRepository = prefsRepo
+        )
+
+        val startDay = java.time.LocalDate.of(2026, 12, 1)
+        val startEpoch = startDay.toEpochDay()
+
+        // Active DAILY series with out-of-order completed subtasks and alerts
+        val meditationTaskId = database.taskDao().insertTask(
+            TaskEntity(
+                title = "Morning Meditation",
+                dateEpochDay = startEpoch,
+                startMinuteOfDay = 480,
+                durationMinutes = 20,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "daily-meditation",
+                createdAtMillis = 100L
+            )
+        )
+        database.taskDao().insertSubtasks(
+            listOf(
+                SubtaskEntity(taskId = meditationTaskId, title = "Second", isCompleted = true, sortOrder = 5),
+                SubtaskEntity(taskId = meditationTaskId, title = "First", isCompleted = true, sortOrder = 1)
+            )
+        )
+        database.taskDao().insertAlerts(
+            listOf(
+                TaskAlertEntity(
+                    taskId = meditationTaskId,
+                    triggerType = "AT_START",
+                    offsetMinutes = 0,
+                    useAlarmSound = true
+                )
+            )
+        )
+
+        // Stopped ONCE row on startDay + 2 sharing the same seriesId must prevent duplicate on day + 2
+        database.taskDao().insertTask(
+            TaskEntity(
+                title = "Stopped override",
+                dateEpochDay = startEpoch + 2L,
+                startMinuteOfDay = 510,
+                durationMinutes = 20,
+                recurrenceRule = RecurrenceEngine.RULE_ONCE,
+                recurrenceSeriesId = "daily-meditation",
+                createdAtMillis = 101L
+            )
+        )
+
+        // Active WEEKLY series
+        txRepo.saveTaskWithDetails(
+            task = TaskEntity(
+                title = "Weekly Review",
+                dateEpochDay = startEpoch,
+                startMinuteOfDay = 1080,
+                durationMinutes = 45,
+                recurrenceRule = RecurrenceEngine.RULE_WEEKLY,
+                recurrenceSeriesId = "weekly-review",
+                createdAtMillis = 200L
+            )
+        )
+
+        val rangeEnd = startDay.plusDays(14)
+        val firstInserted = txRepo.materializeRecurringThrough(
+            rangeEnd = rangeEnd,
+            today = startDay,
+            nowMillis = 5000L
+        )
+        // Daily: days 1..14 minus day 2 (existing ONCE row) = 13 rows; Weekly: days 7, 14 = 2 rows -> 15 total
+        assertEquals(15, firstInserted)
+
+        // Second pass is completely idempotent with 0 duplicates
+        val secondInserted = txRepo.materializeRecurringThrough(
+            rangeEnd = rangeEnd,
+            today = startDay,
+            nowMillis = 6000L
+        )
+        assertEquals(0, secondInserted)
+
+        val allTasks = database.taskDao().getAllTasksWithDetails()
+        val seriesDateKeys = allTasks.mapNotNull { details ->
+            val sid = details.task.recurrenceSeriesId
+            val day = details.task.dateEpochDay
+            if (sid != null && day != null) sid to day else null
+        }
+        assertEquals(seriesDateKeys.size, seriesDateKeys.toSet().size)
+
+        // Verify template subtask normalization (isCompleted = false, sortOrder = 0..n-1) and alert cloning
+        val generatedMeditation = allTasks.first {
+            it.task.recurrenceSeriesId == "daily-meditation" && it.task.dateEpochDay == startEpoch + 3L
+        }
+        assertEquals(listOf("First", "Second"), generatedMeditation.subtasks.sortedBy { it.sortOrder }.map { it.title })
+        assertEquals(listOf(0, 1), generatedMeditation.subtasks.sortedBy { it.sortOrder }.map { it.sortOrder })
+        assertTrue(generatedMeditation.subtasks.all { !it.isCompleted })
+        assertEquals(1, generatedMeditation.alerts.size)
+        assertTrue(generatedMeditation.alerts.single().useAlarmSound)
+
+        // Verify high-water marks advanced atomically
+        assertEquals(startEpoch + 14L, prefsRepo.getSeriesHighWaterEpochDay("daily-meditation"))
+        assertEquals(startEpoch + 14L, prefsRepo.getSeriesHighWaterEpochDay("weekly-review"))
+    }
+
+    @Test
+    fun batchedMaterializeRecurringRollsBackTransactionAndSkipsHighWaterOnFailure() = runTest {
+        val tempFile = java.io.File.createTempFile("batch_rollback_prefs", ".preferences_pb")
+        tempFile.deleteOnExit()
+        val dataStore = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { tempFile }
+        )
+        val prefsRepo = com.habit.app.data.prefs.UserPreferencesRepository(dataStore)
+        val realDao = database.taskDao()
+        val failingDao = object : com.habit.app.data.db.TaskDao by realDao {
+            override suspend fun insertAlerts(alerts: List<TaskAlertEntity>): List<Long> {
+                throw IllegalStateException("Simulated alert insert failure")
+            }
+        }
+        val txRepo = TaskRepository(
+            taskDao = failingDao,
+            alertLogDao = database.scheduledAlertLogDao(),
+            database = database,
+            userPreferencesRepository = prefsRepo
+        )
+
+        val startDay = java.time.LocalDate.of(2026, 12, 1)
+        realDao.upsertTaskWithDetails(
+            task = TaskEntity(
+                title = "Rollback Habit",
+                dateEpochDay = startDay.toEpochDay(),
+                startMinuteOfDay = 540,
+                durationMinutes = 30,
+                recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                recurrenceSeriesId = "rollback-series",
+                createdAtMillis = 10L
+            ),
+            subtasks = emptyList(),
+            alerts = listOf(TaskAlertEntity(taskId = 0L, triggerType = "AT_START", offsetMinutes = 0))
+        )
+
+        val failure = runCatching {
+            txRepo.materializeRecurringThrough(
+                rangeEnd = startDay.plusDays(5),
+                today = startDay,
+                nowMillis = 1000L
+            )
+        }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        // Transaction rolled back: only the original seed row remains, and high-water mark was NOT written
+        assertEquals(1, realDao.getAllTasksWithDetails().size)
+        assertNull(prefsRepo.getSeriesHighWaterEpochDay("rollback-series"))
+    }
+
+    @Test
+    fun batchedMaterializeRecurringExecutesConstantQueriesAcross50SeriesAnd1000Rows() = runTest {
+        val tempFile = java.io.File.createTempFile("batch_bench_prefs", ".preferences_pb")
+        tempFile.deleteOnExit()
+        val dataStore = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { tempFile }
+        )
+        val prefsRepo = com.habit.app.data.prefs.UserPreferencesRepository(dataStore)
+        val realDao = database.taskDao()
+
+        val baseDay = java.time.LocalDate.of(2026, 11, 1)
+        val baseEpoch = baseDay.toEpochDay()
+
+        // Seed 50 recurring series x 20 existing rows = 1,000 task rows
+        val seedTasks = mutableListOf<TaskEntity>()
+        for (s in 1..50) {
+            for (d in 0 until 20) {
+                seedTasks.add(
+                    TaskEntity(
+                        title = "Habit $s",
+                        dateEpochDay = baseEpoch + d,
+                        startMinuteOfDay = 480 + (s % 10) * 30,
+                        durationMinutes = 30,
+                        recurrenceRule = RecurrenceEngine.RULE_DAILY,
+                        recurrenceSeriesId = "series-$s",
+                        createdAtMillis = (s * 100 + d).toLong()
+                    )
+                )
+            }
+        }
+        realDao.insertTasks(seedTasks)
+        assertEquals(1_000, realDao.getAllRecurringSeriesRows().size)
+
+        var allSeriesQueryCount = 0
+        var perSeriesQueryCount = 0
+        var duplicateCheckQueryCount = 0
+        var singleTemplateQueryCount = 0
+        var batchTemplateQueryCount = 0
+        var bulkInsertTasksCalls = 0
+
+        val countingDao = object : com.habit.app.data.db.TaskDao by realDao {
+            override suspend fun getAllRecurringSeriesRows(): List<TaskEntity> {
+                allSeriesQueryCount++
+                return realDao.getAllRecurringSeriesRows()
+            }
+
+            override suspend fun getRecurringSeriesRows(seriesId: String): List<TaskEntity> {
+                perSeriesQueryCount++
+                return realDao.getRecurringSeriesRows(seriesId)
+            }
+
+            override suspend fun countSeriesRowsOnDate(
+                seriesId: String,
+                dateEpochDay: Long,
+                excludeTaskId: Long
+            ): Int {
+                duplicateCheckQueryCount++
+                return realDao.countSeriesRowsOnDate(seriesId, dateEpochDay, excludeTaskId)
+            }
+
+            override suspend fun getTaskWithDetails(taskId: Long): com.habit.app.data.db.TaskWithDetails? {
+                singleTemplateQueryCount++
+                return realDao.getTaskWithDetails(taskId)
+            }
+
+            override suspend fun getTasksWithDetailsByIds(taskIds: List<Long>): List<com.habit.app.data.db.TaskWithDetails> {
+                batchTemplateQueryCount++
+                return realDao.getTasksWithDetailsByIds(taskIds)
+            }
+
+            override suspend fun insertTasks(tasks: List<TaskEntity>): List<Long> {
+                bulkInsertTasksCalls++
+                return realDao.insertTasks(tasks)
+            }
+        }
+
+        val benchRepo = TaskRepository(
+            taskDao = countingDao,
+            alertLogDao = database.scheduledAlertLogDao(),
+            database = database,
+            userPreferencesRepository = prefsRepo
+        )
+
+        val rangeEnd = baseDay.plusDays(26) // 7 new days x 50 series = 350 new rows
+        val inserted = benchRepo.materializeRecurringThrough(
+            rangeEnd = rangeEnd,
+            today = baseDay.plusDays(20),
+            nowMillis = 99_000L
+        )
+
+        assertEquals(350, inserted)
+        // O(1) query counts regardless of S = 50 and M = 350
+        assertEquals(1, allSeriesQueryCount)
+        assertEquals(0, perSeriesQueryCount)
+        assertEquals(0, duplicateCheckQueryCount)
+        assertEquals(0, singleTemplateQueryCount)
+        assertEquals(1, batchTemplateQueryCount)
+        assertEquals(1, bulkInsertTasksCalls)
+
+        val finalRows = realDao.getAllRecurringSeriesRows()
+        assertEquals(1_350, finalRows.size)
+        val uniqueKeys = finalRows.map { it.recurrenceSeriesId!! to it.dateEpochDay!! }.toSet()
+        assertEquals(1_350, uniqueKeys.size)
+        assertEquals(50, prefsRepo.getSeriesHighWaterEpochDays().size)
+    }
 }

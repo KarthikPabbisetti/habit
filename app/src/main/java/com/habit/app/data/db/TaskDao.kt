@@ -102,6 +102,10 @@ interface TaskDao {
     suspend fun getTaskWithDetails(taskId: Long): TaskWithDetails?
 
     @Transaction
+    @Query("SELECT * FROM tasks WHERE id IN (:taskIds)")
+    suspend fun getTasksWithDetailsByIds(taskIds: List<Long>): List<TaskWithDetails>
+
+    @Transaction
     @Query("SELECT * FROM tasks ORDER BY id ASC")
     suspend fun getAllTasksWithDetails(): List<TaskWithDetails>
 
@@ -136,6 +140,16 @@ interface TaskDao {
         dateEpochDay: Long,
         startMinuteOfDay: Int
     )
+
+    @Query(
+        """
+        SELECT * FROM tasks
+        WHERE recurrenceSeriesId IS NOT NULL
+          AND dateEpochDay IS NOT NULL
+        ORDER BY recurrenceSeriesId ASC, dateEpochDay ASC
+        """
+    )
+    suspend fun getAllRecurringSeriesRows(): List<TaskEntity>
 
     @Query(
         """

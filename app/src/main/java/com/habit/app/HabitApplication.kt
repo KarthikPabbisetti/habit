@@ -3,6 +3,7 @@ package com.habit.app
 import android.app.Application
 import android.content.Context
 import androidx.work.Configuration
+import com.habit.app.data.alarm.AlarmSyncCoalescer
 import com.habit.app.data.alarm.NotificationChannels
 import com.habit.app.data.alarm.TaskAlarmScheduler
 import com.habit.app.data.calendar.DeviceCalendarRepository
@@ -44,7 +45,9 @@ class AppContainer(context: Context) {
         TaskRepository(
             taskDao = database.taskDao(),
             alertLogDao = database.scheduledAlertLogDao(),
-            onScheduleChanged = { requestAlarmSync() },
+            onScheduleChangedWithRecurrence = { needsRecurrenceMaterialization ->
+                requestAlarmSync(materializeRecurring = needsRecurrenceMaterialization)
+            },
             onCancelAlarmRequestCodes = { requestCodes ->
                 alarmScheduler.cancelAlarms(requestCodes)
             },
@@ -53,16 +56,23 @@ class AppContainer(context: Context) {
         )
     }
 
-    fun requestAlarmSync() {
-        WidgetRefreshManager.requestCoalescedRefresh(appContext)
-        appScope.launch {
-            val today = LocalDate.now()
+    private val alarmSyncCoalescer = AlarmSyncCoalescer(
+        scope = appScope,
+        debounceMillis = AlarmSyncCoalescer.DEFAULT_DEBOUNCE_MILLIS
+    ) { shouldMaterialize ->
+        val today = LocalDate.now()
+        if (shouldMaterialize) {
             taskRepository.materializeRecurringThrough(
                 rangeEnd = today.plusDays(RecurrenceEngine.DEFAULT_HORIZON_DAYS),
                 today = today
             )
-            alarmScheduler.syncAlarms(today = today)
         }
+        alarmScheduler.syncAlarms(today = today)
+    }
+
+    fun requestAlarmSync(materializeRecurring: Boolean = false) {
+        WidgetRefreshManager.requestCoalescedRefresh(appContext)
+        alarmSyncCoalescer.requestSync(materializeRecurring = materializeRecurring)
     }
 }
 
@@ -77,7 +87,9 @@ class HabitApplication : Application(), Configuration.Provider {
         super.onCreate()
         NotificationChannels.ensureCreated(this)
         container = AppContainer(this)
-        TaskAlarmScheduler.scheduleMidnightMaintenance(this)
-        container.requestAlarmSync()
+        container.appScope.launch {
+            TaskAlarmScheduler.scheduleMidnightMaintenance(this@HabitApplication)
+        }
+        container.requestAlarmSync(materializeRecurring = true)
     }
 }

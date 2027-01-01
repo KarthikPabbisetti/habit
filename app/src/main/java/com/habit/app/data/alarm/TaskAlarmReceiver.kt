@@ -53,7 +53,11 @@ class TaskAlarmReceiver : BroadcastReceiver() {
                             expectedStartMinuteOfDay = expectedStartMinute
                         )
                         if (isValidAction && currentTask != null) {
-                            container.taskRepository.setTaskCompleted(currentTask.id, true)
+                            container.taskRepository.setTaskCompleted(
+                                taskId = currentTask.id,
+                                isCompleted = true,
+                                notifyScheduleChanged = false
+                            )
                         }
                         if (requestCode >= 0) {
                             NotificationManagerCompat.from(context).cancel(requestCode)

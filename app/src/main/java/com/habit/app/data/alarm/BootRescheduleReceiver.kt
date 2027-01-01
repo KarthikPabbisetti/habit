@@ -32,7 +32,10 @@ class BootRescheduleReceiver : BroadcastReceiver() {
                     rangeEnd = today.plusDays(RecurrenceEngine.DEFAULT_HORIZON_DAYS),
                     today = today
                 )
-                container.alarmScheduler.syncAlarms(today = today)
+                container.alarmScheduler.syncAlarms(
+                    today = today,
+                    forceReschedule = true
+                )
                 TaskAlarmScheduler.scheduleMidnightMaintenance(context)
                 WidgetRefreshManager.refreshNow(context)
             } finally {

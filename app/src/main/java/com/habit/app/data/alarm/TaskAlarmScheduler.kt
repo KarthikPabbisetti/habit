@@ -18,27 +18,32 @@ import kotlinx.coroutines.sync.withLock
 import java.time.Duration
 import java.time.LocalDate
 import java.time.ZonedDateTime
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class TaskAlarmScheduler(
     private val context: Context,
     private val taskDao: TaskDao,
     private val alertLogDao: ScheduledAlertLogDao,
-    private val userPreferencesRepository: UserPreferencesRepository
+    private val userPreferencesRepository: UserPreferencesRepository,
+    private val canScheduleExactAlarmsProvider: (Context) -> Boolean = NotificationChannels::canScheduleExactAlarms
 ) {
     private val appContext = context.applicationContext
     private val alarmManager: AlarmManager? = appContext.getSystemService(AlarmManager::class.java)
     private val syncMutex = Mutex()
+    private val scheduledAlarmSnapshots = ConcurrentHashMap<Int, PlannedAlarm>()
 
     /**
      * Reconciles all upcoming alarms within a rolling 48-hour window (`now .. now + 48h`),
      * preserving active snoozes for valid incomplete tasks, canceling stale PendingIntents
-     * via `FLAG_NO_CREATE | FLAG_IMMUTABLE`, and degrading cleanly to `setAndAllowWhileIdle()`
+     * via `FLAG_NO_CREATE | FLAG_IMMUTABLE`, diffing unchanged pending alarms unless
+     * [forceReschedule] is true, and degrading cleanly to `setAndAllowWhileIdle()`
      * when exact alarms are not permitted.
      */
     suspend fun syncAlarms(
         nowMillis: Long = System.currentTimeMillis(),
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = LocalDate.now(),
+        forceReschedule: Boolean = false
     ): Int = syncMutex.withLock {
         NotificationChannels.ensureCreated(appContext)
         val prefs = userPreferencesRepository.preferencesFlow.first()
@@ -55,6 +60,7 @@ class TaskAlarmScheduler(
 
         val windowEndMillis = nowMillis + AlertTriggerCalculator.ROLLING_WINDOW_MILLIS
         val existingLogs = alertLogDao.getAllLogsOnce()
+        val existingLogsByCode = existingLogs.associateBy { it.requestCode }
         val activeTaskDetailsById = tasks
             .filter { !it.task.isCompleted && it.task.dateEpochDay != null }
             .associateBy { it.task.id }
@@ -78,46 +84,105 @@ class TaskAlarmScheduler(
         val staleRequestCodes = existingLogs
             .map { it.requestCode }
             .filter { it !in keepCodes }
+        val hadStaleSnoozeLogs = existingLogs.any { log ->
+            AlertTriggerCalculator.isSnoozeLog(log) && log.requestCode !in retainedSnoozeCodes
+        }
         staleRequestCodes.forEach { requestCode ->
             cancelPendingIntent(requestCode)
+            scheduledAlarmSnapshots.remove(requestCode)
         }
         if (staleRequestCodes.isNotEmpty()) {
             alertLogDao.deleteByRequestCodes(staleRequestCodes)
         }
-        userPreferencesRepository.retainSnoozeAlarmSoundCodes(retainedSnoozeCodes)
-        val snoozeSoundMap = userPreferencesRepository.getSnoozeAlarmSoundMap()
+        if (hadStaleSnoozeLogs) {
+            userPreferencesRepository.retainSnoozeAlarmSoundCodes(retainedSnoozeCodes)
+        }
 
-        // Schedule active alarms and mirror them into scheduled_alert_logs
-        val manager = alarmManager
+        // Diff planned alarms against existing unfired logs and OS PendingIntents
+        val alarmsToSchedule = mutableListOf<PlannedAlarm>()
         plannedAlarms.forEach { alarm ->
-            if (manager != null) {
-                scheduleSingleAlarm(manager, alarm)
+            val existing = existingLogsByCode[alarm.requestCode]
+            val snapshotMatches = scheduledAlarmSnapshots[alarm.requestCode]?.let { it == alarm } ?: true
+            val isUnchanged = !forceReschedule &&
+                existing != null &&
+                !existing.wasFired &&
+                existing.taskId == alarm.taskId &&
+                existing.triggerAtMillis == alarm.triggerAtMillis &&
+                existing.taskTitle == alarm.taskTitle &&
+                existing.label == alarm.label &&
+                snapshotMatches &&
+                hasActivePendingIntent(alarm.requestCode)
+            if (!isUnchanged) {
+                alarmsToSchedule.add(alarm)
             }
         }
-        if (plannedAlarms.isNotEmpty()) {
-            alertLogDao.upsertLogs(plannedAlarms.map { it.toLogEntity() })
+
+        // Determine which retained snoozes actually need re-registration with AlarmManager
+        val snoozesToReschedule = retainedSnoozeLogs.filter { log ->
+            val details = activeTaskDetailsById[log.taskId] ?: return@filter false
+            val expectedTitle = log.taskTitle.ifBlank { details.task.title }
+            val snapshot = scheduledAlarmSnapshots[log.requestCode]
+            val snapshotMatches = snapshot == null || (
+                snapshot.taskId == log.taskId &&
+                    snapshot.triggerAtMillis == log.triggerAtMillis &&
+                    snapshot.taskTitle == expectedTitle &&
+                    snapshot.label == log.label &&
+                    snapshot.expectedDateEpochDay == details.task.dateEpochDay &&
+                    snapshot.expectedCreatedAtMillis == details.task.createdAtMillis &&
+                    snapshot.expectedStartMinuteOfDay == details.task.startMinuteOfDay
+                )
+            forceReschedule || !snapshotMatches || !hasActivePendingIntent(log.requestCode)
         }
 
-        // Re-register retained unfired future snoozes with AlarmManager so they survive
-        // reboot, time/timezone changes, and package updates.
-        retainedSnoozeLogs.forEach { log ->
-            val details = activeTaskDetailsById[log.taskId] ?: return@forEach
-            val useAlarmSound = snoozeSoundMap[log.requestCode]
-                ?: details.alerts.any { it.useAlarmSound }
-            val snoozeAlarm = PlannedAlarm(
-                requestCode = log.requestCode,
-                taskId = log.taskId,
-                taskTitle = log.taskTitle.ifBlank { details.task.title },
-                triggerAtMillis = log.triggerAtMillis,
-                label = log.label,
-                useAlarmSound = useAlarmSound,
-                isAllDaySummary = false,
-                expectedDateEpochDay = details.task.dateEpochDay,
-                expectedCreatedAtMillis = details.task.createdAtMillis,
-                expectedStartMinuteOfDay = details.task.startMinuteOfDay
-            )
-            if (manager != null) {
-                scheduleSingleAlarm(manager, snoozeAlarm)
+        // Cache exact-alarm permission check at most once per sync pass (0 calls on no-op sync)
+        val manager = alarmManager
+        var cachedCanExact: Boolean? = null
+        fun resolveCanExact(): Boolean {
+            return cachedCanExact ?: canScheduleExactAlarmsProvider(appContext).also {
+                cachedCanExact = it
+            }
+        }
+
+        // Schedule changed/new active alarms and mirror them into scheduled_alert_logs
+        if (alarmsToSchedule.isNotEmpty()) {
+            alarmsToSchedule.forEach { alarm ->
+                if (manager != null) {
+                    val usedExact = scheduleSingleAlarm(manager, alarm, resolveCanExact())
+                    if (!usedExact && cachedCanExact == true) {
+                        cachedCanExact = false
+                    }
+                    scheduledAlarmSnapshots[alarm.requestCode] = alarm
+                }
+            }
+            alertLogDao.upsertLogs(alarmsToSchedule.map { it.toLogEntity() })
+        }
+
+        // Re-register retained unfired future snoozes with AlarmManager when forced or missing
+        if (snoozesToReschedule.isNotEmpty()) {
+            val snoozeSoundMap = userPreferencesRepository.getSnoozeAlarmSoundMap()
+            snoozesToReschedule.forEach { log ->
+                val details = activeTaskDetailsById[log.taskId] ?: return@forEach
+                val useAlarmSound = snoozeSoundMap[log.requestCode]
+                    ?: details.alerts.any { it.useAlarmSound }
+                val snoozeAlarm = PlannedAlarm(
+                    requestCode = log.requestCode,
+                    taskId = log.taskId,
+                    taskTitle = log.taskTitle.ifBlank { details.task.title },
+                    triggerAtMillis = log.triggerAtMillis,
+                    label = log.label,
+                    useAlarmSound = useAlarmSound,
+                    isAllDaySummary = false,
+                    expectedDateEpochDay = details.task.dateEpochDay,
+                    expectedCreatedAtMillis = details.task.createdAtMillis,
+                    expectedStartMinuteOfDay = details.task.startMinuteOfDay
+                )
+                if (manager != null) {
+                    val usedExact = scheduleSingleAlarm(manager, snoozeAlarm, resolveCanExact())
+                    if (!usedExact && cachedCanExact == true) {
+                        cachedCanExact = false
+                    }
+                    scheduledAlarmSnapshots[snoozeAlarm.requestCode] = snoozeAlarm
+                }
             }
         }
 
@@ -145,14 +210,27 @@ class TaskAlarmScheduler(
 
         val manager = alarmManager
         if (manager != null) {
-            scheduleSingleAlarm(manager, snoozeAlarm)
+            scheduleSingleAlarm(
+                manager = manager,
+                alarm = snoozeAlarm,
+                canExact = canScheduleExactAlarmsProvider(appContext)
+            )
+            scheduledAlarmSnapshots[snoozeAlarm.requestCode] = snoozeAlarm
         }
         alertLogDao.upsertLog(snoozeAlarm.toLogEntity())
         userPreferencesRepository.setSnoozeUseAlarmSound(snoozeAlarm.requestCode, useAlarmSound)
         snoozeAlarm
     }
 
-    private fun scheduleSingleAlarm(manager: AlarmManager, alarm: PlannedAlarm) {
+    /**
+     * Schedules a single alarm with [manager] using [canExact] and returns true if exact
+     * scheduling succeeded (or false if it degraded to [AlarmManager.setAndAllowWhileIdle]).
+     */
+    private fun scheduleSingleAlarm(
+        manager: AlarmManager,
+        alarm: PlannedAlarm,
+        canExact: Boolean
+    ): Boolean {
         val intent = Intent(appContext, TaskAlarmReceiver::class.java).apply {
             action = TaskAlarmReceiver.ACTION_ALARM_TRIGGER
             putExtra(TaskAlarmReceiver.EXTRA_REQUEST_CODE, alarm.requestCode)
@@ -177,20 +255,21 @@ class TaskAlarmScheduler(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val canExact = NotificationChannels.canScheduleExactAlarms(appContext)
-        if (canExact) {
+        return if (canExact) {
             try {
                 manager.setExactAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
                     alarm.triggerAtMillis,
                     pendingIntent
                 )
+                true
             } catch (_: SecurityException) {
                 manager.setAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
                     alarm.triggerAtMillis,
                     pendingIntent
                 )
+                false
             }
         } else {
             manager.setAndAllowWhileIdle(
@@ -198,12 +277,26 @@ class TaskAlarmScheduler(
                 alarm.triggerAtMillis,
                 pendingIntent
             )
+            false
         }
+    }
+
+    private fun hasActivePendingIntent(requestCode: Int): Boolean {
+        val intent = Intent(appContext, TaskAlarmReceiver::class.java).apply {
+            action = TaskAlarmReceiver.ACTION_ALARM_TRIGGER
+        }
+        return PendingIntent.getBroadcast(
+            appContext,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        ) != null
     }
 
     fun cancelAlarms(requestCodes: List<Int>) {
         requestCodes.distinct().forEach { requestCode ->
             cancelPendingIntent(requestCode)
+            scheduledAlarmSnapshots.remove(requestCode)
         }
     }
 
@@ -243,7 +336,7 @@ class TaskAlarmScheduler(
 
             WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
                 MIDNIGHT_WORK_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
+                ExistingPeriodicWorkPolicy.KEEP,
                 request
             )
         }
